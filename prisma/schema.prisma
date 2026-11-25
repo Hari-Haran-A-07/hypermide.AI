@@ -1,0 +1,346 @@
+// HYPERMIND — Full Prisma Schema
+// PostgreSQL 16 + pgvector | 17 entities
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector"), pg_trgm, uuid_ossp]
+}
+
+// ─── ENUMS ───────────────────────────────────────────────────────────────────
+
+enum SubscriptionTier {
+  FREE
+  PRO
+  BYOK
+  TEAM
+  ENTERPRISE
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+  TOOL
+}
+
+enum AgentStatus {
+  IDLE
+  RUNNING
+  AWAITING_APPROVAL
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum FileType {
+  PDF
+  IMAGE
+  AUDIO
+  VIDEO
+  CODE
+  SPREADSHEET
+  DOCUMENT
+  ARCHIVE
+  OTHER
+}
+
+enum ModelProvider {
+  OPENAI
+  ANTHROPIC
+  GOOGLE
+  DEEPSEEK
+  MISTRAL
+  CUSTOM
+}
+
+// ─── USER ────────────────────────────────────────────────────────────────────
+
+model User {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email              String    @unique
+  name               String
+  avatarUrl          String?
+  passwordHash       String?
+  refreshTokenHash   String?
+  failedLoginAttempts Int      @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  emailVerified      Boolean   @default(false)
+  byokEnabled        Boolean   @default(false)
+  systemPrompt       String?   @db.Text
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  deletedAt          DateTime?
+
+  subscription       Subscription?
+  conversations      Conversation[]
+  files              File[]
+  usageRecords       UsageRecord[]
+  memoryRecords      MemoryRecord[]
+  apiKeys            ApiKey[]
+  projects           Project[]
+  agentTasks         AgentTask[]
+  folders            ConversationFolder[]
+
+  @@index([email])
+  @@map("users")
+}
+
+// ─── SUBSCRIPTION ─────────────────────────────────────────────────────────────
+
+model Subscription {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String           @unique @db.Uuid
+  tier             SubscriptionTier @default(FREE)
+  stripeCustomerId String?
+  stripePriceId    String?
+  currentPeriodEnd DateTime?
+  cancelAtPeriodEnd Boolean         @default(false)
+  monthlyTokenBudget BigInt         @default(100000)
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("subscriptions")
+}
+
+// ─── API KEYS ─────────────────────────────────────────────────────────────────
+
+model ApiKey {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String        @db.Uuid
+  provider     ModelProvider
+  encryptedKey String
+  keyHint      String        // last 4 chars for display
+  label        String?
+  isActive     Boolean       @default(true)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@map("api_keys")
+}
+
+// ─── CONVERSATION ─────────────────────────────────────────────────────────────
+
+model ConversationFolder {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String   @db.Uuid
+  name          String
+  color         String?
+  createdAt     DateTime @default(now())
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@map("conversation_folders")
+}
+
+model Conversation {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @db.Uuid
+  folderId    String?   @db.Uuid
+  title       String    @default("New Conversation")
+  model       String    @default("gpt-4o")
+  provider    ModelProvider @default(OPENAI)
+  systemPrompt String?  @db.Text
+  isPinned    Boolean   @default(false)
+  isArchived  Boolean   @default(false)
+  metadata    Json?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  user     User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder   ConversationFolder? @relation(fields: [folderId], references: [id])
+  messages Message[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("conversations")
+}
+
+// ─── MESSAGES ─────────────────────────────────────────────────────────────────
+
+model Message {
+  id             String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversationId String      @db.Uuid
+  role           MessageRole
+  content        String      @db.Text
+  model          String?
+  provider       ModelProvider?
+  promptTokens   Int         @default(0)
+  completionTokens Int       @default(0)
+  totalTokens    Int         @default(0)
+  latencyMs      Int?
+  finishReason   String?
+  toolCalls      Json?
+  attachments    Json?
+  metadata       Json?
+  createdAt      DateTime    @default(now())
+  deletedAt      DateTime?
+
+  conversation Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  usageRecord  UsageRecord?
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+// ─── FILES ────────────────────────────────────────────────────────────────────
+
+model File {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String   @db.Uuid
+  filename     String
+  mimeType     String
+  fileType     FileType
+  sizeBytes    BigInt
+  r2Key        String   @unique
+  r2Url        String?
+  checksum     String?
+  isProcessed  Boolean  @default(false)
+  pageCount    Int?
+  extractedText String? @db.Text
+  metadata     Json?
+  createdAt    DateTime @default(now())
+  deletedAt    DateTime?
+
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  embeddings FileEmbedding[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("files")
+}
+
+model FileEmbedding {
+  id        String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fileId    String                      @db.Uuid
+  chunkIndex Int
+  chunkText  String                     @db.Text
+  embedding  Unsupported("vector(1536)")?
+  metadata   Json?
+  createdAt  DateTime                   @default(now())
+
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@map("file_embeddings")
+}
+
+// ─── MEMORY ────────────────────────────────────────────────────────────────────
+
+model MemoryRecord {
+  id        String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String                      @db.Uuid
+  type      String                      @default("FACT") // FACT | PREFERENCE | SKILL | CONTEXT
+  content   String                      @db.Text
+  source    String?
+  confidence Float                      @default(1.0)
+  embedding  Unsupported("vector(1536)")?
+  metadata   Json?
+  createdAt  DateTime                   @default(now())
+  updatedAt  DateTime                   @updatedAt
+  expiresAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("memory_records")
+}
+
+// ─── AGENTS ────────────────────────────────────────────────────────────────────
+
+model AgentTask {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String      @db.Uuid
+  parentTaskId String?     @db.Uuid
+  agentType    String      // RESEARCH | CODING | MATH | EDUCATION | BUSINESS | CREATIVE | DATA | SECURITY | ASSISTANT
+  status       AgentStatus @default(IDLE)
+  goal         String      @db.Text
+  plan         Json?       // DAG steps
+  result       Json?
+  errorMessage String?     @db.Text
+  riskTier     Int         @default(1) // 1-4
+  requiresApproval Boolean @default(false)
+  approvedAt   DateTime?
+  approvedBy   String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentTask   AgentTask?    @relation("SubTasks", fields: [parentTaskId], references: [id])
+  subTasks     AgentTask[]   @relation("SubTasks")
+  executionLogs ExecutionLog[]
+
+  @@index([userId, status])
+  @@map("agent_tasks")
+}
+
+model ExecutionLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  taskId     String   @db.Uuid
+  stepIndex  Int
+  stepType   String   // THINK | TOOL_CALL | OBSERVE | RESPOND
+  toolName   String?
+  toolInput  Json?
+  toolOutput Json?
+  thinkingText String? @db.Text
+  durationMs Int?
+  createdAt  DateTime @default(now())
+
+  task AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, stepIndex])
+  @@map("execution_logs")
+}
+
+// ─── USAGE ────────────────────────────────────────────────────────────────────
+
+model UsageRecord {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String        @db.Uuid
+  messageId        String?       @unique @db.Uuid
+  provider         ModelProvider
+  model            String
+  promptTokens     Int           @default(0)
+  completionTokens Int           @default(0)
+  totalTokens      Int           @default(0)
+  costUsd          Decimal       @default(0) @db.Decimal(10, 8)
+  isCached         Boolean       @default(false)
+  createdAt        DateTime      @default(now())
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  message Message? @relation(fields: [messageId], references: [id])
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("usage_records")
+}
+
+// ─── PROJECTS ─────────────────────────────────────────────────────────────────
+
+model Project {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String   @db.Uuid
+  name        String
+  description String?  @db.Text
+  metadata    Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  deletedAt   DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("projects")
+}
