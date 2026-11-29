@@ -63,12 +63,12 @@ export class AppGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.server.to(`user:${userId}`).emit('agent:update', { taskId, ...update });
   }
 
-  emitAgentStep(taskId: string, step: Record<string, unknown>) {
-    this.server.to(`task:${taskId}`).emit('agent:step', step);
+  emitAgentStep(userId: string, taskId: string, step: Record<string, unknown>) {
+    this.server.to(`user:${userId}`).to(`task:${taskId}`).emit('agent:step', { taskId, ...step });
   }
 
-  emitApprovalRequired(userId: string, taskId: string, action: Record<string, unknown>) {
-    this.server.to(`user:${userId}`).emit('agent:approval_required', { taskId, action });
+  emitApprovalRequired(userId: string, approval: Record<string, unknown>) {
+    this.server.to(`user:${userId}`).emit('agent:approval_required', approval);
   }
 
   getConnectedUserCount(): number {
