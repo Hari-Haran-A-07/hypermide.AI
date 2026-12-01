@@ -56,8 +56,8 @@ export class AgentsController {
   // ── Orchestration Activity ──────────────────────────────
   @Get('activity')
   @ApiOperation({ summary: 'Get orchestration activity feed' })
-  getActivity(@Query('limit') limit = 50) {
-    return this.orchestrator.getActivityLog(Number(limit));
+  getActivity(@Req() req: any, @Query('limit') limit = 50) {
+    return this.orchestrator.getActivityLog(Number(limit), req.user.sub);
   }
 
   // ── Tasks ───────────────────────────────────────────────
@@ -136,10 +136,7 @@ export class AgentsController {
   @ApiOperation({ summary: 'Cancel an agent task' })
   async cancelTask(@Param('id') id: string, @Req() req: any) {
     const userId: string = req.user.sub;
-    await this.prisma.agentTask.updateMany({
-      where: { id, userId, status: { in: ['IDLE', 'RUNNING'] as any } },
-      data: { status: 'CANCELLED', completedAt: new Date() },
-    });
+    await this.orchestrator.cancelTask(id, userId);
     return { message: 'Task cancelled' };
   }
 }

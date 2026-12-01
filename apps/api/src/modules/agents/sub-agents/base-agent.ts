@@ -14,9 +14,19 @@ import {
 
 export abstract class BaseAgent {
   protected readonly logger: Logger;
+  protected aiService?: {
+    hasAnyConfiguredProvider: () => boolean;
+    generateCompletion: (userId: string, opts: any) => Promise<any>;
+    selectBestModel: (task: any, budget?: any, requireStructuredOutput?: boolean) => string;
+  };
 
   constructor() {
     this.logger = new Logger(this.constructor.name);
+  }
+
+  /** Attach AI service at runtime when running inside NestJS DI */
+  attachAiService(aiService: NonNullable<BaseAgent['aiService']>): void {
+    this.aiService = aiService;
   }
 
   // ── Identity ──────────────────────────────────────────────

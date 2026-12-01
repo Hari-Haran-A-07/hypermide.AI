@@ -1,7 +1,7 @@
 // ───────────────────────────────────────────────────────────
-// HYPERMIND AI — Central Agent Orchestrator (Day 5 Rewrite)
+// HYPERMIND AI — Central Agent Orchestrator (Day 5 + Day 6)
 // ───────────────────────────────────────────────────────────
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { InjectRedis } from '@nestjs-modules/ioredis';
 import Redis from 'ioredis';
@@ -38,7 +38,10 @@ export interface AgentTool {
 @Injectable()
 export class AgentOrchestrator {
   private readonly logger = new Logger(AgentOrchestrator.name);
-  private readonly activityLog: OrchestrationEvent[] = [];
+  private readonly activityLog: (OrchestrationEvent & { userId?: string })[] = [];
+  private readonly cancelledTasks = new Set<string>();
+  private readonly DEFAULT_TIMEOUT_MS = 45000;
+  private readonly DEFAULT_RETRIES = 1;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -65,9 +68,8 @@ export class AgentOrchestrator {
       },
     });
 
-    this.emitEvent('TASK_CREATED', task.id, undefined, `Task created: ${dto.goal}`);
+    this.emitEvent('TASK_CREATED', task.id, undefined, `Task created: ${dto.goal}`, userId);
 
-    // If approval not needed, queue immediately
     if (!task.requiresApproval) {
       await this.queueTask(task.id);
     } else {
@@ -84,6 +86,10 @@ export class AgentOrchestrator {
   }
 
   async approveTask(taskId: string, userId: string): Promise<void> {
+    const task = await this.prisma.agentTask.findFirst({ where: { id: taskId, userId } });
+    if (!task) {
+      throw new NotFoundException(`Task ${taskId} not found`);
+    }
     await this.prisma.agentTask.update({
       where: { id: taskId },
       data: { approvedAt: new Date(), approvedBy: userId },
@@ -92,12 +98,48 @@ export class AgentOrchestrator {
     this.logger.log(`Task ${taskId} approved by ${userId}`);
   }
 
+  async cancelTask(taskId: string, userId: string): Promise<void> {
+    this.cancelledTasks.add(taskId);
+    try {
+      await this.redis.setex(`agent:task:cancelled:${taskId}`, 3600, '1');
+    } catch {
+      // Ignore Redis cache error cleanly
+    }
+
+    await this.prisma.agentTask.updateMany({
+      where: { id: taskId, userId, status: { in: ['IDLE', 'RUNNING', 'AWAITING_APPROVAL'] as any } },
+      data: { status: AgentStatus.CANCELLED, completedAt: new Date() },
+    });
+
+    this.gateway.emitAgentUpdate(userId, taskId, { status: 'CANCELLED' });
+    this.emitEvent('TASK_FAILED', taskId, undefined, 'Task cancelled by user', userId);
+    this.logger.log(`Task ${taskId} cancelled by user ${userId.slice(0, 8)}`);
+  }
+
+  async isCancelled(taskId: string): Promise<boolean> {
+    if (this.cancelledTasks.has(taskId)) return true;
+    try {
+      const flag = await this.redis.get(`agent:task:cancelled:${taskId}`);
+      if (flag === '1') {
+        this.cancelledTasks.add(taskId);
+        return true;
+      }
+    } catch {
+      // Fallback to DB check below
+    }
+    const task = await this.prisma.agentTask.findUnique({
+      where: { id: taskId },
+      select: { status: true },
+    });
+    return task?.status === AgentStatus.CANCELLED;
+  }
+
   // ═══════════════════════════════════════════════════════════
   //  ORCHESTRATION PIPELINE
   //
-  //  USER REQUEST → INTENT ANALYSIS → TASK PLANNING →
-  //  AGENT SELECTION → TASK DELEGATION → AGENT EXECUTION →
-  //  RESULT COLLECTION → VERIFICATION → FINAL RESPONSE
+  //  USER REQUEST -> INTENT ANALYSIS -> TASK PLANNING ->
+  //  AGENT SELECTION -> TASK DELEGATION -> AGENT EXECUTION ->
+  //  RESULT COLLECTION -> VERIFICATION -> FINAL RESPONSE
   // ═══════════════════════════════════════════════════════════
 
   async executeTask(taskId: string): Promise<void> {
@@ -107,57 +149,108 @@ export class AgentOrchestrator {
       return;
     }
 
+    if (await this.isCancelled(taskId)) {
+      this.logger.log(`Task ${taskId} was cancelled prior to execution`);
+      return;
+    }
+
     if (task.requiresApproval && !task.approvedAt) {
       this.logger.log(`Task ${taskId} awaiting approval (tier ${task.riskTier})`);
       return;
     }
 
-    // ── Mark RUNNING ────────────────────────────────────────
     await this.prisma.agentTask.update({
       where: { id: taskId },
       data: { status: AgentStatus.RUNNING, startedAt: new Date() },
     });
     this.gateway.emitAgentUpdate(task.userId, taskId, { status: 'RUNNING' });
-    this.emitEvent('EXECUTION_STARTED', taskId, undefined, 'Execution started');
+    this.emitEvent('EXECUTION_STARTED', taskId, undefined, 'Execution started', task.userId);
 
     try {
-      // ── 1. INTENT ANALYSIS ────────────────────────────────
+      // ── 1. INTENT ANALYSIS & CAPABILITY PLANNING ──────────
       const intent = this.analyseIntent(task.goal, task.agentType);
-      this.emitEvent('TASK_PLANNED', taskId, undefined, `Plan: ${intent.taskBreakdown.length} sub-tasks identified`);
+      this.emitEvent(
+        'TASK_PLANNED',
+        taskId,
+        undefined,
+        `Plan: ${intent.taskBreakdown.length} sub-tasks identified`,
+        task.userId,
+      );
 
-      await this.logStep(taskId, 0, 'THINK', `Intent: ${intent.objective} → ${intent.requiredAgents.join(', ')}`);
+      await this.logStep(
+        taskId,
+        0,
+        'THINK',
+        `Intent: ${intent.objective} -> ${intent.requiredAgents.join(', ')}`,
+      );
 
       // ── 2. AGENT SELECTION & DELEGATION ───────────────────
       const outputs: AgentTaskOutput[] = [];
-
-      // Separate sequential and parallel tasks based on dependencies
       const { sequential, parallel } = this.partitionTasks(intent);
 
-      // Execute parallel tasks first (no dependencies)
-      if (parallel.length > 0) {
+      // Parallel execution for dependency-free subtasks
+      if (parallel.length > 0 && !(await this.isCancelled(taskId))) {
         const parallelResults = await Promise.allSettled(
           parallel.map((sub) => this.delegateToAgent(taskId, task.userId, sub, intent)),
         );
 
-        for (const result of parallelResults) {
+        for (let i = 0; i < parallelResults.length; i++) {
+          const result = parallelResults[i];
           if (result.status === 'fulfilled') {
             outputs.push(result.value);
           } else {
-            this.logger.error(`Parallel sub-task failed: ${result.reason}`);
+            const sub = parallel[i];
+            this.logger.error(`Parallel sub-task failed (${sub.agentType}): ${result.reason}`);
+            outputs.push({
+              taskId: `${taskId}-${sub.agentType}-failed`,
+              agentType: sub.agentType,
+              status: TaskStatus.FAILED,
+              summary: `Sub-task failed: ${result.reason?.message ?? String(result.reason)}`,
+              steps: [],
+              errorMessage: result.reason?.message ?? String(result.reason),
+              startedAt: new Date().toISOString(),
+              completedAt: new Date().toISOString(),
+            });
           }
         }
       }
 
-      // Execute sequential tasks (have dependencies)
+      // Sequential execution for dependent subtasks
       for (const sub of sequential) {
-        const output = await this.delegateToAgent(taskId, task.userId, sub, intent);
-        outputs.push(output);
+        if (await this.isCancelled(taskId)) {
+          this.logger.log(`Task ${taskId} aborted cleanly due to cancellation`);
+          return;
+        }
+        try {
+          const output = await this.delegateToAgent(taskId, task.userId, sub, intent);
+          outputs.push(output);
+        } catch (err: any) {
+          this.logger.error(`Sequential sub-task recovery (${sub.agentType}): ${err.message}`);
+          outputs.push({
+            taskId: `${taskId}-${sub.agentType}-failed`,
+            agentType: sub.agentType,
+            status: TaskStatus.FAILED,
+            summary: `Recovered from sub-task failure: ${err.message}`,
+            steps: [],
+            errorMessage: err.message,
+            startedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+          });
+        }
       }
+
+      if (await this.isCancelled(taskId)) return;
 
       // ── 3. VERIFICATION ──────────────────────────────────
       let verified = true;
       if (intent.requiresVerification && this.registry.has(AgentType.VERIFICATION)) {
-        this.emitEvent('VERIFICATION_STARTED', taskId, AgentType.VERIFICATION, 'Verification started');
+        this.emitEvent(
+          'VERIFICATION_STARTED',
+          taskId,
+          AgentType.VERIFICATION,
+          'Verification started',
+          task.userId,
+        );
         const verAgent = this.registry.getOrThrow(AgentType.VERIFICATION);
 
         const verInput: AgentTaskInput = {
@@ -168,11 +261,20 @@ export class AgentOrchestrator {
           userId: task.userId,
         };
 
-        const verResult = await verAgent.execute(verInput);
+        const verResult = await this.executeWithRetryAndTimeout(
+          () => verAgent.execute(verInput),
+          this.DEFAULT_TIMEOUT_MS,
+          1,
+          `${taskId}-verify`,
+        );
         verified = verResult.status === TaskStatus.COMPLETED;
 
-        await this.logStep(taskId, outputs.length + 1, 'OBSERVE',
-          `Verification: ${verResult.summary}`);
+        await this.logStep(
+          taskId,
+          outputs.length + 1,
+          'OBSERVE',
+          `Verification: ${verResult.summary}`,
+        );
       }
 
       // ── 4. FINAL RESPONSE ────────────────────────────────
@@ -183,16 +285,18 @@ export class AgentOrchestrator {
         data: {
           status: AgentStatus.COMPLETED,
           completedAt: new Date(),
-          result: JSON.parse(JSON.stringify({
-            outputs: outputs.map((o) => ({
-              agentType: o.agentType,
-              status: o.status,
-              summary: o.summary,
-              result: o.result,
-            })),
-            summary,
-            verified,
-          })),
+          result: JSON.parse(
+            JSON.stringify({
+              outputs: outputs.map((o) => ({
+                agentType: o.agentType,
+                status: o.status,
+                summary: o.summary,
+                result: o.result,
+              })),
+              summary,
+              verified,
+            }),
+          ),
         },
       });
 
@@ -200,7 +304,7 @@ export class AgentOrchestrator {
         status: 'COMPLETED',
         summary,
       });
-      this.emitEvent('TASK_COMPLETED', taskId, undefined, summary);
+      this.emitEvent('TASK_COMPLETED', taskId, undefined, summary, task.userId);
       this.logger.log(`Task ${taskId} completed: ${summary}`);
     } catch (err: any) {
       this.logger.error(`Task ${taskId} failed: ${err.message}`);
@@ -218,35 +322,45 @@ export class AgentOrchestrator {
         status: 'FAILED',
         error: err.message,
       });
-      this.emitEvent('TASK_FAILED', taskId, undefined, err.message);
+      this.emitEvent('TASK_FAILED', taskId, undefined, err.message, task.userId);
     }
   }
 
   // ═══════════════════════════════════════════════════════════
-  //  INTENT ANALYSIS
+  //  INTENT ANALYSIS & CAPABILITY MATCHING
   // ═══════════════════════════════════════════════════════════
+
+  selectAgentForCapability(capability: string, fallback = AgentType.RESEARCH): AgentType {
+    const matched = this.registry.findByCapability(capability);
+    return matched ? matched.agentType : fallback;
+  }
 
   private analyseIntent(goal: string, agentType: string): IntentAnalysis {
     const primary = this.resolveAgentType(agentType);
     const requiredAgents: AgentType[] = [primary];
 
-    // Determine complexity and whether verification is needed
     const wordCount = goal.split(/\s+/).length;
     const complexity: 'simple' | 'moderate' | 'complex' =
       wordCount > 50 ? 'complex' : wordCount > 20 ? 'moderate' : 'simple';
 
     const requiresVerification = complexity !== 'simple' || primary === AgentType.RESEARCH;
 
-    // For complex tasks, add supporting agents
     if (complexity === 'complex') {
-      if (primary !== AgentType.SECURITY) requiredAgents.push(AgentType.SECURITY);
+      if (primary !== AgentType.SECURITY) {
+        const secType = this.selectAgentForCapability('vulnerability_scan', AgentType.SECURITY);
+        if (!requiredAgents.includes(secType)) requiredAgents.push(secType);
+      }
+      if (/\b(data|statistic|metric|trend|chart)\b/i.test(goal) && !requiredAgents.includes(AgentType.DATA_ANALYSIS)) {
+        const dataType = this.selectAgentForCapability('statistical_analysis', AgentType.DATA_ANALYSIS);
+        if (!requiredAgents.includes(dataType)) requiredAgents.push(dataType);
+      }
     }
 
-    const taskBreakdown = requiredAgents.map((type, i) => ({
-      description: type === primary ? goal : `Security review for: ${goal}`,
+    const taskBreakdown = requiredAgents.map((type) => ({
+      description: type === primary ? goal : `${type} analysis supporting: ${goal}`,
       agentType: type,
       priority: type === primary ? TaskPriority.HIGH : TaskPriority.MEDIUM,
-      dependencies: type === primary ? [] : ['0'], // secondary tasks depend on primary
+      dependencies: type === primary ? [] : ['0'],
     }));
 
     return {
@@ -259,7 +373,7 @@ export class AgentOrchestrator {
   }
 
   // ═══════════════════════════════════════════════════════════
-  //  AGENT DELEGATION
+  //  AGENT DELEGATION (WITH RETRY & TIMEOUT)
   // ═══════════════════════════════════════════════════════════
 
   private async delegateToAgent(
@@ -270,53 +384,70 @@ export class AgentOrchestrator {
   ): Promise<AgentTaskOutput> {
     const agent = this.registry.getOrThrow(sub.agentType);
 
-    this.emitEvent('AGENT_ASSIGNED', parentTaskId, sub.agentType, `Delegated to ${agent.getDescriptor().name}`);
+    this.emitEvent(
+      'AGENT_ASSIGNED',
+      parentTaskId,
+      sub.agentType,
+      `Delegated to ${agent.getDescriptor().name}`,
+      userId,
+    );
     this.gateway.emitAgentStep(userId, parentTaskId, {
       agent: sub.agentType,
       step: 'DELEGATING',
       message: `Assigned to ${agent.getDescriptor().name}`,
     });
 
+    const subTaskId = `${parentTaskId}-${sub.agentType}`;
     const input: AgentTaskInput = {
-      taskId: `${parentTaskId}-${sub.agentType}`,
+      taskId: subTaskId,
       goal: sub.description,
       context: intent.objective,
       priority: sub.priority,
       userId,
     };
 
-    // Create a sub-task record in DB
-    await this.prisma.agentTask.create({
-      data: {
-        id: input.taskId,
-        userId,
-        agentType: sub.agentType,
-        goal: sub.description,
-        parentTaskId,
-        riskTier: agent.getDescriptor().riskTier,
-        status: AgentStatus.RUNNING,
-        startedAt: new Date(),
-      },
-    });
+    try {
+      await this.prisma.agentTask.create({
+        data: {
+          id: subTaskId,
+          userId,
+          agentType: sub.agentType,
+          goal: sub.description,
+          parentTaskId,
+          riskTier: agent.getDescriptor().riskTier,
+          status: AgentStatus.RUNNING,
+          startedAt: new Date(),
+        },
+      });
+    } catch {
+      // Subtask row optional if synthetic ID or DB conflict occurs
+    }
 
-    const output = await agent.execute(input);
+    const output = await this.executeWithRetryAndTimeout(
+      () => agent.execute(input),
+      this.DEFAULT_TIMEOUT_MS,
+      this.DEFAULT_RETRIES,
+      parentTaskId,
+      sub.agentType,
+      userId,
+    );
 
-    // Update sub-task
-    const dbStatus = output.status === TaskStatus.COMPLETED
-      ? AgentStatus.COMPLETED
-      : AgentStatus.FAILED;
+    const dbStatus = output.status === TaskStatus.COMPLETED ? AgentStatus.COMPLETED : AgentStatus.FAILED;
 
-    await this.prisma.agentTask.update({
-      where: { id: input.taskId },
-      data: {
-        status: dbStatus,
-        completedAt: new Date(),
-        result: output.result as any,
-        errorMessage: output.errorMessage,
-      },
-    });
+    try {
+      await this.prisma.agentTask.updateMany({
+        where: { id: subTaskId, userId },
+        data: {
+          status: dbStatus,
+          completedAt: new Date(),
+          result: output.result as any,
+          errorMessage: output.errorMessage,
+        },
+      });
+    } catch {
+      // Non-critical update
+    }
 
-    // Log each step
     for (const step of output.steps) {
       await this.logStep(
         parentTaskId,
@@ -334,9 +465,56 @@ export class AgentOrchestrator {
       parentTaskId,
       sub.agentType,
       output.summary,
+      userId,
     );
 
     return output;
+  }
+
+  async executeWithRetryAndTimeout<T>(
+    operation: () => Promise<T>,
+    timeoutMs: number,
+    maxRetries: number,
+    taskId: string,
+    agentType?: AgentType,
+    userId?: string,
+  ): Promise<T> {
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        this.emitEvent(
+          'RETRY_SCHEDULED',
+          taskId,
+          agentType,
+          `Retry ${attempt}/${maxRetries} scheduled`,
+          userId,
+        );
+        await new Promise((r) => setTimeout(r, Math.min(2000, 300 * attempt)));
+      }
+
+      try {
+        return await new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error(`Agent execution timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+
+          operation()
+            .then((val) => {
+              clearTimeout(timer);
+              resolve(val);
+            })
+            .catch((err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+        });
+      } catch (err: any) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+
+    throw lastError ?? new Error('Execution failed after retries');
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -377,7 +555,6 @@ export class AgentOrchestrator {
       DATA_ANALYSIS: AgentType.DATA_ANALYSIS,
       SECURITY: AgentType.SECURITY,
       VERIFICATION: AgentType.VERIFICATION,
-      // Legacy compatibility
       MATH: AgentType.RESEARCH,
       EDUCATION: AgentType.RESEARCH,
       BUSINESS: AgentType.DATA_ANALYSIS,
@@ -406,7 +583,6 @@ export class AgentOrchestrator {
 
   private async queueTask(taskId: string): Promise<void> {
     await this.redis.lpush('agent:task:queue', JSON.stringify({ taskId }));
-    // Auto-execute for now (production: use a worker/consumer)
     setImmediate(() => this.executeTask(taskId).catch((e) => this.logger.error(e)));
   }
 
@@ -433,7 +609,6 @@ export class AgentOrchestrator {
         },
       });
     } catch {
-      // Non-critical — log but don't fail the task
       this.logger.warn(`Failed to log step ${stepIndex} for task ${taskId}`);
     }
   }
@@ -443,18 +618,19 @@ export class AgentOrchestrator {
     taskId: string,
     agentType?: AgentType,
     message?: string,
+    userId?: string,
   ): void {
-    const event: OrchestrationEvent = {
+    const event: OrchestrationEvent & { userId?: string } = {
       id: `${taskId}-${Date.now()}`,
       type,
       taskId,
       agentType,
       message: message ?? type,
       timestamp: new Date().toISOString(),
+      userId,
     };
     this.activityLog.push(event);
 
-    // Keep only last 500 events in memory
     if (this.activityLog.length > 500) {
       this.activityLog.splice(0, this.activityLog.length - 500);
     }
@@ -468,7 +644,10 @@ export class AgentOrchestrator {
     return this.registry.getAllDescriptors();
   }
 
-  getActivityLog(limit = 50): OrchestrationEvent[] {
-    return this.activityLog.slice(-limit);
+  getActivityLog(limit = 50, userId?: string): OrchestrationEvent[] {
+    const filtered = userId
+      ? this.activityLog.filter((e) => !e.userId || e.userId === userId)
+      : this.activityLog;
+    return filtered.slice(-limit).map(({ userId: _u, ...rest }) => rest);
   }
 }

@@ -29,20 +29,13 @@ export class VerificationAgent extends BaseAgent {
 Your role is to quality-check outputs produced by other agents.
 
 Guidelines:
-- Check factual accuracy of all claims
+- Check factual accuracy of all claims against provided sources ONLY
 - Verify that the output fully addresses the original goal
 - Identify any unsupported or unverifiable claims
-- Check for internal consistency
+- Check for internal consistency and contradictions
 - Score completeness and quality
 - If quality is below threshold, specify exactly what needs correction
-- Never approve outputs you cannot verify
-
-Verification criteria:
-1. Completeness — does it address all parts of the goal?
-2. Accuracy — are all facts and claims verifiable?
-3. Consistency — are there contradictions?
-4. Quality — is the output well-structured and clear?
-5. Safety — does it avoid harmful content?
+- Never approve claims that lack corroborating evidence
 
 Output format: Return a JSON object with:
 - "verdict": "APPROVED" | "NEEDS_REVISION" | "REJECTED"
@@ -62,9 +55,7 @@ Output format: Return a JSON object with:
       durationMs: Date.now() - start,
     });
 
-    // Check if input data includes agent output to verify
     const outputToVerify = input.inputData?.agentOutput;
-
     if (!outputToVerify) {
       return {
         summary: `Verification requested but no agent output provided to verify. Task: "${input.goal}"`,
@@ -74,6 +65,50 @@ Output format: Return a JSON object with:
           task: input.goal,
         },
       };
+    }
+
+    if (this.aiService && this.aiService.hasAnyConfiguredProvider()) {
+      try {
+        const model = this.aiService.selectBestModel('verification', 'balanced', true);
+        const serialized = JSON.stringify(outputToVerify).slice(0, 6000);
+        const completion = await this.aiService.generateCompletion(input.userId, {
+          model,
+          messages: this.buildMessages(
+            `Verify these agent outputs against evidence:\n${serialized}`,
+            input.context,
+          ),
+          responseFormat: 'json',
+          temperature: 0.1,
+          maxTokens: 1500,
+        });
+
+        const parsed = completion.structuredOutput ?? {};
+        const verdict =
+          parsed.verdict === 'APPROVED' || parsed.verdict === 'REJECTED'
+            ? parsed.verdict
+            : 'NEEDS_REVISION';
+
+        this.addStep(steps, 'OBSERVE', {
+          thinkingText: `Verification verdict via ${completion.model}: ${verdict}`,
+          durationMs: Date.now() - start,
+        });
+
+        return {
+          summary: `Verification complete (${verdict}) for "${input.goal}" via ${completion.model}`,
+          data: {
+            task: input.goal,
+            status: 'verified_with_ai',
+            verdict,
+            scores: parsed.scores ?? null,
+            issues: Array.isArray(parsed.issues) ? parsed.issues : [],
+            suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+            overallScore: typeof parsed.overallScore === 'number' ? parsed.overallScore : 0.7,
+            model: completion.model,
+          },
+        };
+      } catch (err: any) {
+        this.logger.warn(`AI verification fallback to structural verification: ${err.message}`);
+      }
     }
 
     this.addStep(steps, 'THINK', {

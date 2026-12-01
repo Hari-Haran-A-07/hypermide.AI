@@ -53,15 +53,67 @@ Output format: Return a JSON object with:
       durationMs: Date.now() - start,
     });
 
-    // Step 2: Simulate search (real implementation calls AiService)
+    const externalEvidence = input.inputData?.externalEvidence as string | undefined;
+
+    // Step 2: Execute AI synthesis if AiService is attached and configured
+    if (this.aiService && this.aiService.hasAnyConfiguredProvider()) {
+      try {
+        const model = this.aiService.selectBestModel('research', 'balanced', true);
+        const contextText = [input.context, externalEvidence].filter(Boolean).join('\n\n');
+
+        this.addStep(steps, 'TOOL_CALL', {
+          toolName: 'ai_research_synthesis',
+          toolInput: { query: input.goal, model, hasExternalEvidence: Boolean(externalEvidence) },
+          durationMs: Date.now() - start,
+        });
+
+        const completion = await this.aiService.generateCompletion(input.userId, {
+          model,
+          messages: this.buildMessages(input.goal, contextText || undefined),
+          responseFormat: 'json',
+          temperature: 0.25,
+          maxTokens: 2500,
+        });
+
+        const parsed = completion.structuredOutput ?? {};
+        const summary =
+          typeof parsed.summary === 'string' && parsed.summary.trim()
+            ? parsed.summary
+            : `Research task completed: "${input.goal}"`;
+
+        this.addStep(steps, 'OBSERVE', {
+          thinkingText: `Synthesized response using ${completion.model} (${completion.totalTokens} tokens, ${completion.latencyMs}ms)`,
+          durationMs: Date.now() - start,
+        });
+
+        return {
+          summary,
+          data: {
+            query: input.goal,
+            status: 'completed_with_ai',
+            model: completion.model,
+            provider: completion.provider,
+            costUsd: completion.costUsd,
+            latencyMs: completion.latencyMs,
+            findings: Array.isArray(parsed.findings) ? parsed.findings : [{ text: completion.content }],
+            confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.65,
+            gaps: Array.isArray(parsed.gaps) ? parsed.gaps : [],
+            rawContent: completion.content,
+          },
+        };
+      } catch (err: any) {
+        this.logger.warn(`AI-backed research failed cleanly, returning diagnostic state: ${err.message}`);
+      }
+    }
+
+    // Framework-ready fallback when no AI keys are configured
     this.addStep(steps, 'TOOL_CALL', {
       toolName: 'web_search',
       toolInput: { query: input.goal },
-      toolOutput: { status: 'ready_for_ai', note: 'Requires AI provider integration for live search' },
+      toolOutput: { status: 'ready_for_ai', note: 'Requires AI provider integration for live synthesis' },
       durationMs: Date.now() - start,
     });
 
-    // Step 3: Synthesis
     this.addStep(steps, 'THINK', {
       thinkingText: 'Synthesising findings into structured report',
       durationMs: Date.now() - start,

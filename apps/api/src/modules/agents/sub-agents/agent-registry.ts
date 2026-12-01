@@ -1,11 +1,11 @@
 // ───────────────────────────────────────────────────────────
 // HYPERMIND AI — Agent Registry
 // ───────────────────────────────────────────────────────────
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { BaseAgent } from './base-agent';
 import { AgentType, AgentDescriptor } from '../types';
+import { AiService } from '../../ai/ai.service';
 
-// Import all agents
 import { ResearchAgent } from './research.agent';
 import { CodingAgent } from './coding.agent';
 import { CinemaAgent } from './cinema.agent';
@@ -18,6 +18,8 @@ import { VerificationAgent } from './verification.agent';
 export class AgentRegistry implements OnModuleInit {
   private readonly logger = new Logger(AgentRegistry.name);
   private readonly agents = new Map<AgentType, BaseAgent>();
+
+  constructor(@Optional() private readonly aiService?: AiService) {}
 
   onModuleInit() {
     this.registerDefaults();
@@ -35,6 +37,9 @@ export class AgentRegistry implements OnModuleInit {
     ];
 
     for (const agent of defaultAgents) {
+      if (this.aiService) {
+        agent.attachAiService(this.aiService);
+      }
       this.register(agent);
     }
 
@@ -42,6 +47,9 @@ export class AgentRegistry implements OnModuleInit {
   }
 
   register(agent: BaseAgent): void {
+    if (this.aiService) {
+      agent.attachAiService(this.aiService);
+    }
     this.agents.set(agent.agentType, agent);
     this.logger.log(`Agent registered: ${agent.name} (${agent.agentType})`);
   }
@@ -70,7 +78,6 @@ export class AgentRegistry implements OnModuleInit {
     return this.getAll().map((a) => a.getDescriptor());
   }
 
-  /** Find the best agent for a given capability */
   findByCapability(capability: string): BaseAgent | undefined {
     for (const agent of this.agents.values()) {
       if (agent.getDescriptor().capabilities.some((c) => c.name === capability)) {
@@ -80,7 +87,6 @@ export class AgentRegistry implements OnModuleInit {
     return undefined;
   }
 
-  /** Find agents matching any of the given types */
   getMany(types: AgentType[]): BaseAgent[] {
     return types
       .map((t) => this.agents.get(t))
