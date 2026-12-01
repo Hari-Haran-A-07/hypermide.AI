@@ -15,6 +15,7 @@ import {
   Compass,
   FileText,
   Check,
+  Microscope,
 } from 'lucide-react';
 import { useUIStore } from '@/lib/stores/ui-store';
 import { mockConversations } from '@/lib/mock-data';
@@ -113,6 +114,14 @@ export function CommandMenu() {
           >
             <Bot className="h-4 w-4 text-sky-400" />
             <span>Autonomous Agent Cockpit</span>
+          </CommandItem>
+
+          <CommandItem
+            onSelect={() => runCommand(() => router.push('/research'))}
+            className="flex items-center gap-2.5 text-xs py-2.5"
+          >
+            <Microscope className="h-4 w-4 text-emerald-400" />
+            <span>Deep Research Engine</span>
           </CommandItem>
 
           <CommandItem

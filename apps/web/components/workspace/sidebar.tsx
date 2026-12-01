@@ -21,6 +21,7 @@ import {
   MessageSquare,
   Bot,
   Clapperboard,
+  Microscope,
 } from 'lucide-react';
 import { cn, formatRelativeTime } from '@/lib/utils';
 import { useUIStore } from '@/lib/stores/ui-store';
@@ -57,6 +58,11 @@ const workspaceNavItems: WorkspaceNavItem[] = [
     label: 'Agents',
     href: '/agents',
     icon: Bot,
+  },
+  {
+    label: 'Deep Research',
+    href: '/research',
+    icon: Microscope,
   },
   {
     label: 'Creative Studio',
