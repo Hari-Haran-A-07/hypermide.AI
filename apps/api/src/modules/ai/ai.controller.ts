@@ -1,5 +1,13 @@
 import {
-  Controller, Post, Body, Req, Res, UseGuards, HttpCode, HttpStatus,
+  Controller,
+  Post,
+  Get,
+  Body,
+  Req,
+  Res,
+  UseGuards,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { Response } from 'express';
@@ -16,7 +24,7 @@ export class AiController {
 
   @Post('stream')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Stream a chat completion via SSE' })
+  @ApiOperation({ summary: 'Stream a chat completion via SSE with automatic provider fallback' })
   async streamChat(
     @Body() dto: ChatRequestDto,
     @Req() req: any,
@@ -24,5 +32,17 @@ export class AiController {
   ): Promise<void> {
     const userId: string = req.user.sub;
     await this.aiService.streamChat(dto, res, userId);
+  }
+
+  @Get('models')
+  @ApiOperation({ summary: 'List supported AI models with capability matrix and configured status' })
+  getModels() {
+    return this.aiService.getAvailableModels();
+  }
+
+  @Get('providers')
+  @ApiOperation({ summary: 'List AI providers and their server-side configuration status' })
+  getProviders() {
+    return this.aiService.getConfiguredProviders();
   }
 }
