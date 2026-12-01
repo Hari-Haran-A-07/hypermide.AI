@@ -11,5 +11,6 @@ module.exports = {
   testEnvironment: 'node',
   moduleNameMapper: {
     '^src/(.*)$': '<rootDir>/src/$1',
+    '^@nestjs/terminus$': '<rootDir>/test/__mocks__/nestjs-terminus.ts',
   },
 };
