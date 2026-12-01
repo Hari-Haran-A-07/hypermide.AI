@@ -1,103 +1,831 @@
-import { Injectable, Logger } from '@nestjs/common';
+// ───────────────────────────────────────────────────────────
+// HYPERMIND AI — Day 6: Advanced Memory Service
+// ───────────────────────────────────────────────────────────
+import {
+  Injectable,
+  Logger,
+  Optional,
+  BadRequestException,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma/prisma.service';
+import { SecurityService } from '../../shared/security/security.service';
 import { InjectRedis } from '@nestjs-modules/ioredis';
 import Redis from 'ioredis';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { ConfigService } from '@nestjs/config';
+import {
+  MemoryType,
+  MemoryScope,
+  MemoryEntry,
+  MemoryProfile,
+  MemorySearchQuery,
+} from './types';
 
 export interface MemorySearchResult {
   id: string;
   content: string;
   type: string;
+  scope?: MemoryScope;
   confidence: number;
   similarity: number;
+  relevanceScore?: number;
 }
 
 @Injectable()
 export class MemoryService {
   private readonly logger = new Logger(MemoryService.name);
-  private google: GoogleGenerativeAI;
+  private google: GoogleGenerativeAI | null = null;
+  private readonly CACHE_TTL = 3600;
+  private readonly security: SecurityService;
 
   constructor(
     private prisma: PrismaService,
     @InjectRedis() private redis: Redis,
     private config: ConfigService,
+    @Optional() securityService?: SecurityService,
   ) {
-    this.google = new GoogleGenerativeAI(this.config.get('GOOGLE_AI_API_KEY') ?? '');
+    const googleKey = this.config.get<string>('GOOGLE_AI_API_KEY');
+    if (googleKey && !googleKey.startsWith('AIza...')) {
+      this.google = new GoogleGenerativeAI(googleKey);
+    }
+    this.security = securityService ?? new SecurityService(redis);
   }
 
-  async storeMemory(userId: string, content: string, type = 'FACT'): Promise<string> {
-    const embedding = await this.generateEmbedding(content);
+  private cacheKey(userId: string, memoryId: string): string {
+    return `memory:${userId}:${memoryId}`;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  MEMORY CRUD (Strict User Isolation + Consent + Safety)
+  // ═══════════════════════════════════════════════════════════
+
+  async storeMemory(
+    userId: string,
+    rawContent: string,
+    type: MemoryType | string = MemoryType.FACT,
+    opts?: {
+      scope?: MemoryScope;
+      source?: string;
+      confidence?: number;
+      tags?: string[];
+      consentGiven?: boolean;
+      expiresAt?: Date;
+    },
+  ): Promise<string> {
+    if (!userId) {
+      throw new BadRequestException('Authenticated userId is required');
+    }
+
+    const content = this.security.sanitizeInput(rawContent, 8000);
+    const scope = opts?.scope ?? MemoryScope.LONG_TERM;
+
+    // Prompt-injection guard on stored memory content
+    const injectionCheck = this.security.detectPromptInjection(content);
+    if (injectionCheck.isSuspicious) {
+      await this.security.logAuditEvent(userId, 'MEMORY_STORE', 'memory_records', 'BLOCKED', {
+        reason: 'prompt_injection_detected',
+        patterns: injectionCheck.matchedPatterns,
+      });
+      throw new BadRequestException(
+        'Memory content blocked: unsafe instruction-override pattern detected',
+      );
+    }
+
+    // Credential & sensitive-data protection + explicit consent enforcement
+    const sensitiveScan = this.security.detectSensitiveData(content);
+    if (sensitiveScan.hasCredentials) {
+      await this.security.logAuditEvent(userId, 'MEMORY_STORE', 'memory_records', 'BLOCKED', {
+        reason: 'credential_pattern_detected',
+        categories: sensitiveScan.categories,
+      });
+      throw new BadRequestException(
+        'Cannot store raw API keys, passwords, or private credentials in persistent memory',
+      );
+    }
+
+    const needsConsent = sensitiveScan.hasSensitiveData || scope === MemoryScope.PERMANENT;
+    if (needsConsent && opts?.consentGiven !== true) {
+      await this.security.logAuditEvent(userId, 'MEMORY_STORE', 'memory_records', 'BLOCKED', {
+        reason: 'explicit_consent_required',
+        scope,
+        sensitiveCategories: sensitiveScan.categories,
+      });
+      throw new BadRequestException(
+        'Explicit consent (consentGiven: true) is required to store sensitive or permanent information',
+      );
+    }
+
+    // Duplicate detection (scoped strictly to userId)
+    const existing = await this.findDuplicate(userId, content);
+    if (existing) {
+      this.logger.log(`Duplicate memory detected, updating: ${existing}`);
+      await this.prisma.memoryRecord.update({
+        where: { id: existing },
+        data: {
+          confidence: opts?.confidence ?? 1.0,
+          updatedAt: new Date(),
+        },
+      });
+      await this.redis.del(this.cacheKey(userId, existing));
+      return existing;
+    }
+
+    // Generate embedding for semantic search when key is configured
+    let embedding: number[] | undefined;
+    try {
+      if (this.google) {
+        embedding = await this.generateEmbedding(content);
+      }
+    } catch {
+      this.logger.warn('Embedding generation failed, storing without vector');
+    }
+
+    // Calculate expiration based on retention policy
+    let expiresAt = opts?.expiresAt;
+    if (!expiresAt) {
+      expiresAt = this.calcExpiry(scope);
+    }
+
+    const metadata = {
+      scope,
+      tags: opts?.tags ?? [],
+      consentGiven: opts?.consentGiven ?? !needsConsent,
+      sensitiveCategories: sensitiveScan.categories,
+    };
 
     const record = await this.prisma.memoryRecord.create({
       data: {
         userId,
         content,
-        type,
-        embedding: embedding as any,
+        type: String(type),
+        source: opts?.source,
+        confidence: opts?.confidence ?? 1.0,
+        metadata: metadata as Prisma.InputJsonValue,
+        expiresAt,
       },
     });
 
-    // Cache for 1 hour
-    await this.redis.setex(`memory:${record.id}`, 3600, JSON.stringify({ content, type }));
+    // Store vector column safely via parameterized SQL (Prisma Unsupported("vector") field)
+    if (embedding && embedding.length > 0) {
+      try {
+        const vectorLiteral = `[${embedding.map((n) => Number(n)).join(',')}]`;
+        await this.prisma.$executeRaw`
+          UPDATE memory_records
+          SET embedding = ${vectorLiteral}::vector
+          WHERE id = ${record.id}::uuid AND user_id = ${userId}::uuid
+        `;
+      } catch {
+        this.logger.warn(`Failed to write vector embedding for memory ${record.id}`);
+      }
+    }
+
+    const entry: MemoryEntry = {
+      id: record.id,
+      userId,
+      type: record.type as MemoryType,
+      scope,
+      content: record.content,
+      source: record.source ?? undefined,
+      confidence: record.confidence,
+      tags: metadata.tags,
+      metadata,
+      createdAt: record.createdAt.toISOString(),
+      updatedAt: record.updatedAt.toISOString(),
+      expiresAt: record.expiresAt?.toISOString(),
+      consentGiven: metadata.consentGiven,
+    };
+
+    const ttlSeconds = expiresAt
+      ? Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000))
+      : this.CACHE_TTL;
+    if (ttlSeconds > 0) {
+      await this.redis.setex(
+        this.cacheKey(userId, record.id),
+        Math.min(this.CACHE_TTL, ttlSeconds),
+        JSON.stringify(entry),
+      );
+    }
+    await this.security.logAuditEvent(userId, 'MEMORY_STORE', record.id, 'SUCCESS', {
+      type,
+      scope,
+    });
+
+    this.logger.log(`Memory stored: ${record.id} type=${type} user=${userId.slice(0, 8)}`);
     return record.id;
   }
+
+  async getMemory(memoryId: string, userId: string): Promise<MemoryEntry | null> {
+    if (!userId || !memoryId) return null;
+
+    // User-scoped Redis cache lookup (strict isolation + expiry check)
+    const cached = await this.redis.get(this.cacheKey(userId, memoryId));
+    if (cached) {
+      const data = JSON.parse(cached) as MemoryEntry;
+      if (data.userId === userId) {
+        if (data.expiresAt && new Date(data.expiresAt) <= new Date()) {
+          await this.redis.del(this.cacheKey(userId, memoryId));
+          return null;
+        }
+        return data;
+      }
+    }
+
+    const record = await this.prisma.memoryRecord.findFirst({
+      where: {
+        id: memoryId,
+        userId,
+        deletedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+    });
+    if (!record) return null;
+
+    const meta = (record.metadata as Record<string, any>) ?? {};
+    const entry: MemoryEntry = {
+      id: record.id,
+      userId: record.userId,
+      type: record.type as MemoryType,
+      scope: meta.scope ?? MemoryScope.LONG_TERM,
+      content: record.content,
+      source: record.source ?? undefined,
+      confidence: record.confidence,
+      tags: meta.tags ?? [],
+      metadata: meta,
+      createdAt: record.createdAt.toISOString(),
+      updatedAt: record.updatedAt.toISOString(),
+      expiresAt: record.expiresAt?.toISOString(),
+      consentGiven: meta.consentGiven,
+    };
+
+    await this.redis.setex(this.cacheKey(userId, memoryId), this.CACHE_TTL, JSON.stringify(entry));
+    return entry;
+  }
+
+  async updateMemory(
+    memoryId: string,
+    userId: string,
+    data: {
+      content?: string;
+      type?: string;
+      scope?: MemoryScope;
+      confidence?: number;
+      tags?: string[];
+      consentGiven?: boolean;
+    },
+  ): Promise<void> {
+    const existing = await this.prisma.memoryRecord.findFirst({
+      where: { id: memoryId, userId, deletedAt: null },
+    });
+    if (!existing) {
+      throw new NotFoundException('Memory not found');
+    }
+
+    const updateData: Prisma.MemoryRecordUpdateManyMutationInput = {
+      updatedAt: new Date(),
+    };
+
+    if (data.content !== undefined) {
+      const sanitized = this.security.sanitizeInput(data.content, 8000);
+      const injection = this.security.detectPromptInjection(sanitized);
+      if (injection.isSuspicious) {
+        throw new BadRequestException('Updated memory blocked: unsafe instruction pattern detected');
+      }
+      const sensitive = this.security.detectSensitiveData(sanitized);
+      if (sensitive.hasCredentials) {
+        throw new BadRequestException('Cannot store raw credentials in memory');
+      }
+      if (sensitive.hasSensitiveData && data.consentGiven !== true && !(existing.metadata as any)?.consentGiven) {
+        throw new BadRequestException('Explicit consent required for sensitive content');
+      }
+      updateData.content = sanitized;
+    }
+
+    if (data.type !== undefined) updateData.type = String(data.type);
+    if (data.confidence !== undefined) updateData.confidence = data.confidence;
+
+    if (data.scope !== undefined || data.tags !== undefined || data.consentGiven !== undefined) {
+      const existingMeta = (existing.metadata as Record<string, any>) ?? {};
+      const nextScope = data.scope ?? existingMeta.scope ?? MemoryScope.LONG_TERM;
+      updateData.metadata = {
+        ...existingMeta,
+        scope: nextScope,
+        tags: data.tags ?? existingMeta.tags ?? [],
+        consentGiven: data.consentGiven ?? existingMeta.consentGiven ?? false,
+      } as Prisma.InputJsonValue;
+
+      if (data.scope !== undefined) {
+        updateData.expiresAt = this.calcExpiry(nextScope) ?? null;
+      }
+    }
+
+    await this.prisma.memoryRecord.updateMany({
+      where: { id: memoryId, userId, deletedAt: null },
+      data: updateData,
+    });
+    await this.redis.del(this.cacheKey(userId, memoryId));
+    await this.security.logAuditEvent(userId, 'MEMORY_UPDATE', memoryId, 'SUCCESS');
+  }
+
+  async deleteMemory(memoryId: string, userId: string): Promise<void> {
+    const result = await this.prisma.memoryRecord.updateMany({
+      where: { id: memoryId, userId, deletedAt: null },
+      data: { deletedAt: new Date() },
+    });
+    if (result.count === 0) {
+      throw new NotFoundException('Memory not found');
+    }
+    await this.redis.del(this.cacheKey(userId, memoryId));
+    await this.security.logAuditEvent(userId, 'MEMORY_DELETE', memoryId, 'SUCCESS');
+    this.logger.log(`Memory deleted: ${memoryId} user=${userId.slice(0, 8)}`);
+  }
+
+  async deleteAllUserMemories(userId: string): Promise<number> {
+    const result = await this.prisma.memoryRecord.updateMany({
+      where: { userId, deletedAt: null },
+      data: { deletedAt: new Date() },
+    });
+
+    // Clear ONLY this user's cached memories (never flush other users' keys)
+    const keys = await this.scanUserKeys(userId);
+    if (keys.length > 0) {
+      await this.redis.del(...keys);
+    }
+
+    await this.security.logAuditEvent(userId, 'MEMORY_DELETE_ALL', 'memory_records', 'SUCCESS', {
+      deletedCount: result.count,
+    });
+    return result.count;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  MEMORY SEARCH & RETRIEVAL
+  // ═══════════════════════════════════════════════════════════
 
   async searchRelevantMemories(
     userId: string,
     query: string,
     limit = 5,
   ): Promise<MemorySearchResult[]> {
-    const queryEmbedding = await this.generateEmbedding(query);
+    const cleanQuery = this.security.sanitizeInput(query, 1000);
 
-    // pgvector cosine similarity search
-    const results = await this.prisma.$queryRaw<any[]>`
-      SELECT
-        id,
-        content,
-        type,
-        confidence,
-        1 - (embedding <=> ${JSON.stringify(queryEmbedding)}::vector) AS similarity
-      FROM memory_records
-      WHERE user_id = ${userId}::uuid
-        AND deleted_at IS NULL
-        AND expires_at IS NULL OR expires_at > NOW()
-      ORDER BY embedding <=> ${JSON.stringify(queryEmbedding)}::vector
-      LIMIT ${limit}
-    `;
+    let queryEmbedding: number[] | null = null;
+    if (this.google) {
+      try {
+        queryEmbedding = await this.generateEmbedding(cleanQuery);
+      } catch {
+        queryEmbedding = null;
+      }
+    }
 
-    return results.map((r) => ({
-      id: r.id,
-      content: r.content,
-      type: r.type,
-      confidence: r.confidence,
-      similarity: parseFloat(r.similarity),
-    }));
+    if (queryEmbedding) {
+      try {
+        const vectorLiteral = `[${queryEmbedding.map((n) => Number(n)).join(',')}]`;
+        const results = await this.prisma.$queryRaw<any[]>`
+          SELECT
+            id, content, type, confidence, metadata,
+            1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
+          FROM memory_records
+          WHERE user_id = ${userId}::uuid
+            AND deleted_at IS NULL
+            AND embedding IS NOT NULL
+            AND (expires_at IS NULL OR expires_at > NOW())
+          ORDER BY embedding <=> ${vectorLiteral}::vector
+          LIMIT ${limit}
+        `;
+
+        if (results.length > 0) {
+          return results.map((r) => {
+            const similarity = parseFloat(r.similarity ?? '0.5');
+            const relevanceScore = this.computeRelevanceScore(similarity, r.confidence, r.content, cleanQuery);
+            return {
+              id: r.id,
+              content: r.content,
+              type: r.type,
+              scope: r.metadata?.scope,
+              confidence: r.confidence,
+              similarity,
+              relevanceScore,
+            };
+          });
+        }
+      } catch {
+        // Fallback smoothly to keyword/text search when pgvector is unavailable
+      }
+    }
+
+    return this.textSearchMemories(userId, cleanQuery, limit);
   }
 
+  async advancedSearch(query: MemorySearchQuery): Promise<MemorySearchResult[]> {
+    const { userId, limit = 10, minConfidence = 0.5 } = query;
+    const cleanQuery = this.security.sanitizeInput(query.query, 1000);
+
+    // Safe parameterized Prisma query when filters include types/scopes
+    const allowedTypes = Object.values(MemoryType);
+    const validTypes = query.types?.filter((t) => allowedTypes.includes(t));
+
+    if (this.google) {
+      try {
+        const queryEmbedding = await this.generateEmbedding(cleanQuery);
+        const vectorLiteral = `[${queryEmbedding.map((n) => Number(n)).join(',')}]`;
+        const typeClause =
+          validTypes && validTypes.length > 0
+            ? Prisma.sql`AND type IN (${Prisma.join(validTypes)})`
+            : Prisma.empty;
+
+        const results = await this.prisma.$queryRaw<any[]>`
+          SELECT
+            id, content, type, confidence, metadata,
+            1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
+          FROM memory_records
+          WHERE user_id = ${userId}::uuid
+            AND deleted_at IS NULL
+            AND embedding IS NOT NULL
+            AND confidence >= ${minConfidence}
+            AND (expires_at IS NULL OR expires_at > NOW())
+            ${typeClause}
+          ORDER BY embedding <=> ${vectorLiteral}::vector
+          LIMIT ${limit * 2}
+        `;
+
+        const filtered = results
+          .filter((r) => !query.scopes?.length || query.scopes.includes(r.metadata?.scope ?? MemoryScope.LONG_TERM))
+          .slice(0, limit);
+
+        if (filtered.length > 0) {
+          return filtered.map((r) => {
+            const similarity = parseFloat(r.similarity ?? '0.5');
+            return {
+              id: r.id,
+              content: r.content,
+              type: r.type,
+              scope: r.metadata?.scope,
+              confidence: r.confidence,
+              similarity,
+              relevanceScore: this.computeRelevanceScore(similarity, r.confidence, r.content, cleanQuery),
+            };
+          });
+        }
+      } catch {
+        // Fallback to Prisma text search below
+      }
+    }
+
+    return this.textSearchMemories(userId, cleanQuery, limit, {
+      types: validTypes,
+      scopes: query.scopes,
+      minConfidence,
+    });
+  }
+
+  private async textSearchMemories(
+    userId: string,
+    query: string,
+    limit: number,
+    filters?: { types?: MemoryType[]; scopes?: MemoryScope[]; minConfidence?: number },
+  ): Promise<MemorySearchResult[]> {
+    const terms = query
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length > 2)
+      .slice(0, 6);
+
+    const where: Prisma.MemoryRecordWhereInput = {
+      userId,
+      deletedAt: null,
+      AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }],
+    };
+
+    if (filters?.types?.length) {
+      where.type = { in: filters.types.map(String) };
+    }
+    if (filters?.minConfidence !== undefined) {
+      where.confidence = { gte: filters.minConfidence };
+    }
+    if (terms.length > 0) {
+      (where.AND as Prisma.MemoryRecordWhereInput[]).push({
+        OR: terms.map((term) => ({
+          content: { contains: term, mode: 'insensitive' as const },
+        })),
+      });
+    }
+
+    const records = await this.prisma.memoryRecord.findMany({
+      where,
+      orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
+      take: limit * 2,
+    });
+
+    const filtered = records
+      .filter((r) => {
+        if (!filters?.scopes?.length) return true;
+        const scope = ((r.metadata as Record<string, any>)?.scope ?? MemoryScope.LONG_TERM) as MemoryScope;
+        return filters.scopes.includes(scope);
+      })
+      .slice(0, limit);
+
+    return filtered
+      .map((r) => {
+        const lowerContent = r.content.toLowerCase();
+        const matchRatio =
+          terms.length > 0
+            ? terms.filter((t) => lowerContent.includes(t)).length / terms.length
+            : 0.5;
+        const similarity = Number((0.45 + matchRatio * 0.45).toFixed(3));
+        return {
+          id: r.id,
+          content: r.content,
+          type: r.type,
+          scope: (r.metadata as Record<string, any>)?.scope,
+          confidence: r.confidence,
+          similarity,
+          relevanceScore: this.computeRelevanceScore(similarity, r.confidence, r.content, query),
+        };
+      })
+      .sort((a, b) => (b.relevanceScore ?? b.similarity) - (a.relevanceScore ?? a.similarity));
+  }
+
+  private computeRelevanceScore(
+    similarity: number,
+    confidence: number,
+    content: string,
+    query: string,
+  ): number {
+    const queryWords = query.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+    const contentLower = content.toLowerCase();
+    const lexicalBonus =
+      queryWords.length > 0
+        ? (queryWords.filter((w) => contentLower.includes(w)).length / queryWords.length) * 0.15
+        : 0;
+    const raw = similarity * 0.7 + confidence * 0.15 + lexicalBonus;
+    return Number(Math.min(1, Math.max(0, raw)).toFixed(3));
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  MEMORY CONTEXT BUILDING
+  // ═══════════════════════════════════════════════════════════
+
   async buildMemoryContext(userId: string, query: string): Promise<string> {
+    if (!userId || !query?.trim()) return '';
+
     const memories = await this.searchRelevantMemories(userId, query, 5);
     if (memories.length === 0) return '';
 
     const formatted = memories
-      .filter((m) => m.similarity > 0.75)
-      .map((m) => `- [${m.type}] ${m.content}`)
+      .filter((m) => (m.relevanceScore ?? m.similarity) >= 0.55)
+      .map((m) => {
+        const safeContent = this.security.sanitizeMemoryForContext(m.content);
+        return `- [${m.type}] ${safeContent} (confidence: ${(m.confidence * 100).toFixed(0)}%)`;
+      })
       .join('\n');
 
     return formatted ? `\n\n<user_memory>\n${formatted}\n</user_memory>` : '';
   }
 
-  async extractAndStoreFromConversation(userId: string, messages: { role: string; content: string }[]): Promise<void> {
-    // Extract facts from conversation using lightweight heuristics
-    const userMessages = messages.filter((m) => m.role === 'user').slice(-3);
+  // ═══════════════════════════════════════════════════════════
+  //  MEMORY PROFILE & MANAGEMENT
+  // ═══════════════════════════════════════════════════════════
+
+  async getMemoryProfile(userId: string): Promise<MemoryProfile> {
+    const records = await this.prisma.memoryRecord.findMany({
+      where: {
+        userId,
+        deletedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+      select: { type: true, metadata: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const byType: Record<string, number> = {};
+    const byScope: Record<string, number> = {};
+
+    for (const r of records) {
+      byType[r.type] = (byType[r.type] ?? 0) + 1;
+      const scope = (r.metadata as any)?.scope ?? 'LONG_TERM';
+      byScope[scope] = (byScope[scope] ?? 0) + 1;
+    }
+
+    return {
+      userId,
+      totalMemories: records.length,
+      byType,
+      byScope,
+      oldestMemory: records[0]?.createdAt.toISOString(),
+      newestMemory: records[records.length - 1]?.createdAt.toISOString(),
+    };
+  }
+
+  async listUserMemories(
+    userId: string,
+    opts?: { type?: string; scope?: string; page?: number; limit?: number },
+  ): Promise<{ memories: MemoryEntry[]; total: number }> {
+    const page = Math.max(1, opts?.page ?? 1);
+    const limit = Math.min(100, Math.max(1, opts?.limit ?? 20));
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.MemoryRecordWhereInput = {
+      userId,
+      deletedAt: null,
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+    };
+    if (opts?.type) where.type = opts.type;
+
+    const [records, total] = await Promise.all([
+      this.prisma.memoryRecord.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.memoryRecord.count({ where }),
+    ]);
+
+    const memories = records
+      .map((r) => {
+        const meta = (r.metadata as Record<string, any>) ?? {};
+        return {
+          id: r.id,
+          userId: r.userId,
+          type: r.type as MemoryType,
+          scope: meta.scope ?? MemoryScope.LONG_TERM,
+          content: r.content,
+          source: r.source ?? undefined,
+          confidence: r.confidence,
+          tags: meta.tags ?? [],
+          metadata: meta,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+          expiresAt: r.expiresAt?.toISOString(),
+          consentGiven: meta.consentGiven,
+        } as MemoryEntry;
+      })
+      .filter((m) => !opts?.scope || m.scope === opts.scope);
+
+    return { memories, total };
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  CONVERSATION MEMORY EXTRACTION
+  // ═══════════════════════════════════════════════════════════
+
+  async extractAndStoreFromConversation(
+    userId: string,
+    messages: { role: string; content: string }[],
+    consentGiven = true,
+  ): Promise<string[]> {
+    const stored: string[] = [];
+    const userMessages = messages.filter((m) => m.role === 'user').slice(-5);
+
     for (const msg of userMessages) {
-      if (msg.content.includes('I am') || msg.content.includes('I work') || msg.content.includes('I prefer')) {
-        await this.storeMemory(userId, msg.content, 'PREFERENCE');
+      const content = msg.content;
+      if (!content?.trim()) continue;
+
+      try {
+        if (/\b(I am|I'm|my name is|I work|I live|I prefer|I like|I need)\b/i.test(content)) {
+          const id = await this.storeMemory(userId, content, MemoryType.PREFERENCE, {
+            scope: MemoryScope.LONG_TERM,
+            source: 'conversation_extraction',
+            consentGiven,
+          });
+          stored.push(id);
+        }
+
+        if (/\b(use|prefer|framework|language|stack|tool|IDE)\b/i.test(content) && content.length < 500) {
+          const id = await this.storeMemory(userId, content, MemoryType.SKILL, {
+            scope: MemoryScope.LONG_TERM,
+            source: 'conversation_extraction',
+            consentGiven,
+          });
+          stored.push(id);
+        }
+      } catch {
+        // Skip messages that trigger consent or injection policies during passive extraction
       }
+    }
+
+    return [...new Set(stored)];
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  MEMORY SUMMARIZATION
+  // ═══════════════════════════════════════════════════════════
+
+  async summarizeMemories(userId: string): Promise<string> {
+    const memories = await this.prisma.memoryRecord.findMany({
+      where: {
+        userId,
+        deletedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+      orderBy: { confidence: 'desc' },
+      take: 25,
+    });
+
+    if (memories.length === 0) return 'No memories stored for this user.';
+
+    const grouped: Record<string, string[]> = {};
+    for (const m of memories) {
+      if (!grouped[m.type]) grouped[m.type] = [];
+      grouped[m.type].push(m.content);
+    }
+
+    const sections = Object.entries(grouped)
+      .map(
+        ([type, items]) =>
+          `**${type}** (${items.length}):\n${items.map((i) => `  - ${i.slice(0, 120)}`).join('\n')}`,
+      )
+      .join('\n\n');
+
+    return `Memory Summary (${memories.length} items):\n\n${sections}`;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  RETENTION & CLEANUP
+  // ═══════════════════════════════════════════════════════════
+
+  async cleanExpiredMemories(): Promise<number> {
+    const expired = await this.prisma.memoryRecord.findMany({
+      where: {
+        expiresAt: { lte: new Date() },
+        deletedAt: null,
+      },
+      select: { id: true, userId: true },
+    });
+
+    const result = await this.prisma.memoryRecord.updateMany({
+      where: {
+        expiresAt: { lte: new Date() },
+        deletedAt: null,
+      },
+      data: { deletedAt: new Date() },
+    });
+
+    if (expired.length > 0) {
+      await Promise.all(
+        expired.map((m) => this.redis.del(this.cacheKey(m.userId, m.id)).catch(() => 0)),
+      );
+    }
+
+    if (result.count > 0) {
+      this.logger.log(`Cleaned ${result.count} expired memories`);
+    }
+    return result.count;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  //  HELPERS
+  // ═══════════════════════════════════════════════════════════
+
+  private async findDuplicate(userId: string, content: string): Promise<string | null> {
+    const normalised = content.toLowerCase().trim().slice(0, 200);
+    const prefix = normalised.slice(0, Math.min(50, normalised.length));
+    if (!prefix) return null;
+
+    const existing = await this.prisma.memoryRecord.findFirst({
+      where: {
+        userId,
+        deletedAt: null,
+        content: { startsWith: prefix, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    return existing?.id ?? null;
+  }
+
+  private calcExpiry(scope: MemoryScope): Date | undefined {
+    const now = new Date();
+    switch (scope) {
+      case MemoryScope.SHORT_TERM:
+        return new Date(now.getTime() + 4 * 60 * 60 * 1000); // 4 hours
+      case MemoryScope.WORKING:
+        return new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours
+      default:
+        return undefined; // LONG_TERM and PERMANENT do not expire automatically
     }
   }
 
+  private async scanUserKeys(userId: string): Promise<string[]> {
+    const pattern = `memory:${userId}:*`;
+    if (typeof (this.redis as any).scan === 'function') {
+      const matched: string[] = [];
+      let cursor = '0';
+      do {
+        const [nextCursor, keys] = await (this.redis as any).scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+        cursor = nextCursor;
+        matched.push(...keys);
+      } while (cursor !== '0');
+      return matched;
+    }
+    return this.redis.keys(pattern);
+  }
+
   private async generateEmbedding(text: string): Promise<number[]> {
+    if (!this.google) {
+      throw new Error('Google AI API key not configured for embeddings');
+    }
     const model = this.google.getGenerativeModel({ model: 'text-embedding-004' });
     const result = await model.embedContent(text);
     return result.embedding.values;
