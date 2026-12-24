@@ -1,0 +1,14 @@
+{
+  "moduleFileExtensions": ["js", "json", "ts"],
+  "rootDir": "..",
+  "testEnvironment": "node",
+  "testRegex": "day9-live-redis\\.live-test\\.ts$",
+  "transform": {
+    "^.+\\.ts$": "ts-jest"
+  },
+  "moduleNameMapper": {
+    "^src/(.*)$": "<rootDir>/src/$1",
+    "^@nestjs/terminus$": "<rootDir>/test/__mocks__/nestjs-terminus.ts"
+  },
+  "testTimeout": 30000
+}
