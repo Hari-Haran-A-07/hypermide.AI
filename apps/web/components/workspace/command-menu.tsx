@@ -10,15 +10,12 @@ import {
   Settings,
   PlusCircle,
   Upload,
-  Palette,
-  FileCode,
-  Compass,
-  FileText,
   Check,
   Microscope,
+  Database,
 } from 'lucide-react';
 import { useUIStore } from '@/lib/stores/ui-store';
-import { mockConversations } from '@/lib/mock-data';
+import { useConversationsStore } from '@/lib/stores/conversations-store';
 import { getModelById } from '@/lib/models';
 import { THEME_OPTIONS } from '@/components/shared/theme-selector';
 import {
@@ -41,6 +38,7 @@ export function CommandMenu() {
     setCommandMenuOpen,
     setActiveConversationId,
   } = useUIStore();
+  const conversations = useConversationsStore((s) => s.conversations);
 
   // Listen for Cmd+K / Ctrl+K keyboard shortcut
   React.useEffect(() => {
@@ -85,13 +83,13 @@ export function CommandMenu() {
           <CommandItem
             onSelect={() =>
               runCommand(() => {
-                router.push('/chat');
+                router.push('/knowledge');
               })
             }
             className="flex items-center gap-2.5 text-xs py-2.5"
           >
             <Upload className="h-4 w-4 text-accent" />
-            <span>Upload Document / Context</span>
+            <span>Upload Document / Knowledge</span>
             <CommandShortcut>⌘U</CommandShortcut>
           </CommandItem>
         </CommandGroup>
@@ -125,6 +123,14 @@ export function CommandMenu() {
           </CommandItem>
 
           <CommandItem
+            onSelect={() => runCommand(() => router.push('/knowledge'))}
+            className="flex items-center gap-2.5 text-xs py-2.5"
+          >
+            <Database className="h-4 w-4 text-cyan-400" />
+            <span>Unified Knowledge Hub</span>
+          </CommandItem>
+
+          <CommandItem
             onSelect={() => runCommand(() => router.push('/studio'))}
             className="flex items-center gap-2.5 text-xs py-2.5"
           >
@@ -145,37 +151,39 @@ export function CommandMenu() {
         <CommandSeparator />
 
         {/* 3. Recent Conversations */}
-        <CommandGroup heading="Recent Conversations">
-          {mockConversations.slice(0, 5).map((conv) => {
-            const model = getModelById(conv.modelId);
+        {conversations.length > 0 && (
+          <CommandGroup heading="Recent Conversations">
+            {conversations.slice(0, 5).map((conv) => {
+              const model = getModelById(conv.modelId);
 
-            return (
-              <CommandItem
-                key={conv.id}
-                onSelect={() =>
-                  runCommand(() => {
-                    setActiveConversationId(conv.id);
-                    router.push('/chat');
-                  })
-                }
-                className="flex items-center justify-between text-xs py-2.5"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0"
-                    style={{ backgroundColor: model.iconColor }}
-                  />
-                  <span className="truncate max-w-[280px] sm:max-w-[340px]">
-                    {conv.title}
+              return (
+                <CommandItem
+                  key={conv.id}
+                  onSelect={() =>
+                    runCommand(() => {
+                      setActiveConversationId(conv.id);
+                      router.push(`/chat/${conv.id}`);
+                    })
+                  }
+                  className="flex items-center justify-between text-xs py-2.5"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: model.iconColor }}
+                    />
+                    <span className="truncate max-w-[280px] sm:max-w-[340px]">
+                      {conv.title}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-muted-foreground font-mono shrink-0 ml-2">
+                    {model.name}
                   </span>
-                </div>
-                <span className="text-[10px] text-muted-foreground font-mono shrink-0 ml-2">
-                  {model.name}
-                </span>
-              </CommandItem>
-            );
-          })}
-        </CommandGroup>
+                </CommandItem>
+              );
+            })}
+          </CommandGroup>
+        )}
 
         <CommandSeparator />
 

@@ -1,26 +1,24 @@
 'use client';
 
 import * as React from 'react';
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   Menu,
   PanelLeft,
   Bell,
-  Check,
   User,
   Settings,
   CreditCard,
   LogOut,
   ChevronDown,
-  Sparkles,
   Command,
-  HelpCircle,
 } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { toast } from 'sonner';
+import { cn, formatRelativeTime } from '@/lib/utils';
 import { useUIStore } from '@/lib/stores/ui-store';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import { useConversationsStore } from '@/lib/stores/conversations-store';
 import { getModelById } from '@/lib/models';
-import { mockUser, mockNotifications, type NotificationItem } from '@/lib/mock-data';
 import { ThemeSelector } from '@/components/shared/theme-selector';
 import { ModelSelector } from '@/components/chat/model-selector';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
@@ -37,6 +35,15 @@ interface WorkspaceHeaderProps {
   className?: string;
 }
 
+function getInitials(name?: string, email?: string): string {
+  const source = name?.trim() || email?.trim() || 'HM';
+  const parts = source.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
 export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -49,16 +56,25 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
     setCommandMenuOpen,
   } = useUIStore();
 
-  const [notifications, setNotifications] =
-    React.useState<NotificationItem[]>(mockNotifications);
+  const { user, logout } = useAuthStore();
+  const {
+    notifications,
+    dismissedNotificationIds,
+    markNotificationsRead,
+    reset: resetWorkspaceStore,
+  } = useConversationsStore();
 
-  const unreadCount = notifications.filter((n) => n.unread).length;
+  const unreadCount = notifications.filter(
+    (n) => !dismissedNotificationIds.includes(n.id),
+  ).length;
 
-  const handleMarkAllRead = () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
+  const handleLogout = async () => {
+    await logout();
+    resetWorkspaceStore();
+    toast.success('Signed out');
+    router.replace('/login');
   };
 
-  // Derive readable page title from current pathname
   const getPageTitle = () => {
     if (pathname.startsWith('/chat')) return 'Conversational Intelligence';
     if (pathname.startsWith('/agents')) return 'Autonomous Agents';
@@ -72,17 +88,20 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
   };
 
   const selectedModel = getModelById(selectedModelId);
+  const userName = user?.name || 'HYPERMIND User';
+  const userEmail = user?.email || '';
+  const userPlan = user?.subscription?.tier ? `${user.subscription.tier} Plan` : 'FREE Plan';
+  const userInitials = getInitials(user?.name, user?.email);
 
   return (
     <header
       className={cn(
         'flex h-14 w-full items-center justify-between px-3 sm:px-4 border-b border-border bg-card/60 backdrop-blur-md sticky top-0 z-30 shrink-0',
-        className
+        className,
       )}
     >
       {/* 1. Left Section: Sidebar Toggle & Page Title */}
       <div className="flex items-center gap-2 sm:gap-3">
-        {/* Mobile menu button */}
         <button
           type="button"
           onClick={toggleMobileNav}
@@ -92,7 +111,6 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           <Menu className="h-4 w-4" />
         </button>
 
-        {/* Desktop sidebar toggle button (shown when sidebar is collapsed) */}
         {!sidebarOpen && (
           <button
             type="button"
@@ -104,7 +122,6 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           </button>
         )}
 
-        {/* Page Title */}
         <div className="flex items-center gap-2">
           <h1 className="text-xs sm:text-sm font-semibold tracking-tight text-foreground truncate max-w-[140px] sm:max-w-[260px] md:max-w-none">
             {getPageTitle()}
@@ -119,10 +136,11 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           trigger={
             <button
               type="button"
+              aria-label={`Select AI model. Current: ${selectedModel.name}`}
               className={cn(
                 'group inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl',
                 'bg-background/60 hover:bg-muted border border-border/70 text-foreground transition-all duration-150',
-                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary shadow-xs hover:shadow-glow'
+                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary shadow-xs hover:shadow-glow',
               )}
             >
               <span
@@ -141,9 +159,8 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
         />
       </div>
 
-      {/* 3. Right Section: Theme Selector, Notification Bell, User Avatar */}
+      {/* 3. Right Section: Command Palette, Theme Selector, Notifications, Avatar */}
       <div className="flex items-center gap-1.5 sm:gap-2">
-        {/* Command Menu quick trigger button on tablets/desktop */}
         <button
           type="button"
           onClick={() => setCommandMenuOpen(true)}
@@ -154,10 +171,8 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           <span className="text-[11px] font-mono">⌘K</span>
         </button>
 
-        {/* Theme Selector Dropdown */}
         <ThemeSelector variant="dropdown" />
 
-        {/* Notification Bell Dropdown */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -181,7 +196,7 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
               {unreadCount > 0 && (
                 <button
                   type="button"
-                  onClick={handleMarkAllRead}
+                  onClick={markNotificationsRead}
                   className="text-[11px] text-primary hover:underline font-medium"
                 >
                   Mark all as read
@@ -189,30 +204,42 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
               )}
             </div>
             <div className="py-1 space-y-1 max-h-64 overflow-y-auto">
-              {notifications.map((item) => (
-                <div
-                  key={item.id}
-                  className={cn(
-                    'p-2 rounded-lg text-xs space-y-1 transition-colors',
-                    item.unread ? 'bg-accent/20' : 'hover:bg-muted/50'
-                  )}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-foreground">{item.title}</span>
-                    <span className="text-[10px] text-muted-foreground font-mono">
-                      {item.time}
-                    </span>
-                  </div>
-                  <p className="text-muted-foreground text-[11px] leading-relaxed">
-                    {item.description}
-                  </p>
-                </div>
-              ))}
+              {notifications.length === 0 ? (
+                <p className="p-4 text-center text-xs text-muted-foreground">
+                  No agent or system notifications yet.
+                </p>
+              ) : (
+                notifications.map((item) => {
+                  const isUnread = !dismissedNotificationIds.includes(item.id);
+                  return (
+                    <button
+                      type="button"
+                      key={item.id}
+                      onClick={() => router.push('/agents')}
+                      className={cn(
+                        'w-full text-left p-2 rounded-lg text-xs space-y-1 transition-colors',
+                        isUnread ? 'bg-accent/20 hover:bg-accent/30' : 'hover:bg-muted/50',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground truncate">
+                          {item.title}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground font-mono shrink-0">
+                          {formatRelativeTime(item.timestamp)}
+                        </span>
+                      </div>
+                      <p className="text-muted-foreground text-[11px] leading-relaxed line-clamp-2">
+                        {item.description}
+                      </p>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {/* User Avatar Dropdown */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -221,9 +248,11 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
               className="flex items-center gap-1.5 p-0.5 rounded-full ring-offset-background transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               <Avatar className="h-8 w-8 border border-border">
-                <AvatarImage src={mockUser.avatar} alt={mockUser.name} />
+                {user?.avatarUrl ? (
+                  <AvatarImage src={user.avatarUrl} alt={userName} />
+                ) : null}
                 <AvatarFallback className="bg-primary/20 text-primary text-xs font-bold">
-                  {mockUser.fallback}
+                  {userInitials}
                 </AvatarFallback>
               </Avatar>
             </button>
@@ -232,12 +261,14 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           <DropdownMenuContent align="end" className="w-56 p-1.5 bg-card border-border shadow-xl">
             <DropdownMenuLabel className="p-2">
               <div className="flex flex-col space-y-0.5">
-                <p className="text-xs font-semibold text-foreground">{mockUser.name}</p>
-                <p className="text-[11px] text-muted-foreground truncate font-mono">
-                  {mockUser.email}
-                </p>
+                <p className="text-xs font-semibold text-foreground">{userName}</p>
+                {userEmail && (
+                  <p className="text-[11px] text-muted-foreground truncate font-mono">
+                    {userEmail}
+                  </p>
+                )}
                 <span className="inline-block mt-1 text-[10px] font-medium text-primary bg-primary/10 rounded px-1.5 py-0.2 w-fit">
-                  {mockUser.plan}
+                  {userPlan}
                 </span>
               </div>
             </DropdownMenuLabel>
@@ -270,7 +301,7 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
             <DropdownMenuSeparator />
 
             <DropdownMenuItem
-              onClick={() => router.push('/login')}
+              onClick={handleLogout}
               className="gap-2 text-xs cursor-pointer text-destructive focus:text-destructive focus:bg-destructive/10"
             >
               <LogOut className="h-3.5 w-3.5" />

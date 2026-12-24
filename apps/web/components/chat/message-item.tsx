@@ -27,6 +27,8 @@ interface MessageItemProps {
   onRegenerate?: (messageId: string) => void;
   onEdit?: (messageId: string, newContent: string) => void;
   isStreaming?: boolean;
+  assistantName?: string;
+  dir?: 'ltr' | 'rtl';
 }
 
 export function MessageItem({
@@ -34,6 +36,8 @@ export function MessageItem({
   onRegenerate,
   onEdit,
   isStreaming = false,
+  assistantName,
+  dir = 'ltr',
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -112,6 +116,9 @@ export function MessageItem({
         >
           {/* Header Bar */}
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            {!isUser && assistantName && (
+              <span className="font-semibold text-foreground">{assistantName}</span>
+            )}
             {!isUser && (
               <ModelBadge
                 modelId={model.id}
@@ -176,6 +183,7 @@ export function MessageItem({
             </div>
           ) : (
             <div
+              dir={dir}
               className={cn(
                 'rounded-2xl text-sm leading-relaxed',
                 isUser
@@ -187,6 +195,25 @@ export function MessageItem({
               {/* Streaming cursor indicator */}
               {!isUser && message.status === 'streaming' && (
                 <span className="inline-block w-2 h-4 ml-0.5 bg-primary/80 animate-pulse rounded-sm align-text-bottom" />
+              )}
+              {!isUser && message.knowledgeSources && message.knowledgeSources.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/40">
+                  <span className="text-[10px] font-mono uppercase text-muted-foreground mr-1">
+                    Sources:
+                  </span>
+                  {message.knowledgeSources.map((src, idx) => (
+                    <span
+                      key={`${src.sourceType}-${src.sourceId}-${idx}`}
+                      title={src.excerpt || src.title}
+                      className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-mono text-primary"
+                    >
+                      <span>{src.sourceType}</span>
+                      <span>·</span>
+                      <span className="truncate max-w-[140px]">{src.title}</span>
+                      {src.chunkIndex !== undefined && <span>#{src.chunkIndex}</span>}
+                    </span>
+                  ))}
+                </div>
               )}
             </div>
           )}
@@ -228,6 +255,29 @@ export function MessageItem({
                 <RotateCw className="w-3.5 h-3.5" />
               </button>
             )}
+
+            {!isUser &&
+              (message.routedIntent ||
+                message.latencyMs !== undefined ||
+                message.usage) && (
+                <span className="ml-2 inline-flex flex-wrap items-center gap-2 text-[10px] font-mono text-muted-foreground/80">
+                  {message.routedIntent && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400">
+                      auto → {message.routedIntent}
+                    </span>
+                  )}
+                  {message.latencyMs !== undefined && message.latencyMs > 0 && (
+                    <span>{(message.latencyMs / 1000).toFixed(2)}s</span>
+                  )}
+                  {message.usage?.totalTokens !== undefined && (
+                    <span>{message.usage.totalTokens.toLocaleString()} tok</span>
+                  )}
+                  {message.usage?.costUsd !== undefined &&
+                    message.usage.costUsd > 0 && (
+                      <span>${message.usage.costUsd.toFixed(4)}</span>
+                    )}
+                </span>
+              )}
 
             {!isUser && (
               <>

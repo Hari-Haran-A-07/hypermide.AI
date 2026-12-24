@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Brain,
@@ -24,6 +24,7 @@ import {
   Eye,
   RefreshCw,
   Loader2,
+  type LucideIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -47,15 +48,18 @@ import {
   fetchAgentTasks,
   createAgentTask,
   approveTask,
+  cancelTask,
   fetchActivityFeed,
   type AgentDescriptorDTO,
   type AgentStatsDTO,
   type AgentTaskDTO,
   type OrchestrationEventDTO,
 } from '@/lib/api/agents-client';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import { subscribeAgentEvents } from '@/lib/ws/socket-client';
 
 // ── Icon mapping for agent types ────────────────────────────
-const AGENT_ICON_MAP: Record<string, React.ComponentType<any>> = {
+const AGENT_ICON_MAP: Record<string, LucideIcon> = {
   RESEARCH: Globe,
   CODING: Code2,
   CINEMA: Film,
@@ -224,10 +228,28 @@ function taskToTimeline(task: AgentTaskDTO): TaskTimelineItem[] {
     });
   }
 
+  const outputs = Array.isArray((task.result as { outputs?: unknown })?.outputs)
+    ? ((task.result as { outputs: { agentType?: string; status?: string; summary?: string }[] }).outputs)
+    : [];
+  outputs.forEach((subOut, idx) => {
+    items.push({
+      id: `${task.id}-sub-${idx}`,
+      step: `${subOut.agentType ?? 'SUB_AGENT'} Output`,
+      description: subOut.summary ?? 'Sub-agent stage executed',
+      status: subOut.status === 'COMPLETED' ? 'complete' : subOut.status === 'FAILED' ? 'failed' : 'executing',
+      duration: '—',
+    });
+  });
+
   if (task.completedAt) {
     items.push({
       id: `${task.id}-done`,
-      step: task.status === 'COMPLETED' ? 'Task Completed' : 'Task Failed',
+      step:
+        task.status === 'COMPLETED'
+          ? 'Task Completed'
+          : task.status === 'CANCELLED'
+            ? 'Task Cancelled'
+            : 'Task Failed',
       description: task.errorMessage ?? 'Completed successfully',
       status: task.status === 'COMPLETED' ? 'complete' : 'failed',
       duration: '0s',
@@ -261,15 +283,29 @@ export default function AgentsDashboardPage() {
     summary: 'A task requiring human approval is pending.',
   });
 
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const [wsConnected, setWsConnected] = useState(false);
+  const inFlightRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+
   // ── Fetch data from API ────────────────────────────────────
   const refreshData = useCallback(async () => {
+    if (!isAuthenticated || inFlightRef.current) return;
+
+    inFlightRef.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
       const [descriptors, statsData, taskData, activityData] = await Promise.allSettled([
-        fetchAgentTypes(),
-        fetchAgentStats(),
-        fetchAgentTasks({ limit: 100 }),
-        fetchActivityFeed(50),
+        fetchAgentTypes(controller.signal),
+        fetchAgentStats(controller.signal),
+        fetchAgentTasks({ limit: 100 }, controller.signal),
+        fetchActivityFeed(50, controller.signal),
       ]);
+
+      if (controller.signal.aborted) return;
 
       if (descriptors.status === 'fulfilled' && taskData.status === 'fulfilled') {
         const taskList = taskData.value.tasks;
@@ -286,19 +322,85 @@ export default function AgentsDashboardPage() {
         setActivity(activityData.value);
       }
     } catch {
-      // API not available — use fallback agents
-      setApiAvailable(false);
+      if (!controller.signal.aborted) {
+        setApiAvailable(false);
+      }
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        inFlightRef.current = false;
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [isAuthenticated]);
+
+  const hasActiveTasks = useMemo(
+    () => tasks.some((t) => t.status === 'RUNNING' || t.status === 'AWAITING_APPROVAL' || t.status === 'IDLE'),
+    [tasks],
+  );
+
+  // Initial fetch, visibility sync, and live Socket.IO event subscription
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setWsConnected(false);
+      setLoading(false);
+      return;
+    }
+
+    refreshData();
+
+    const unsubscribe = subscribeAgentEvents({
+      onConnectionChange: setWsConnected,
+      onUpdate: () => {
+        refreshData();
+      },
+      onStep: () => {
+        refreshData();
+      },
+      onApprovalRequired: () => {
+        refreshData();
+      },
+    });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubscribe();
+      abortRef.current?.abort();
+    };
+  }, [isAuthenticated, refreshData]);
+
+  // Adaptive visibility-aware fallback polling (isolated from WS lifecycle)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    const pollMs = wsConnected ? 30000 : hasActiveTasks ? 5000 : 30000;
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshData();
+      }
+    }, pollMs);
+
+    return () => {
+      clearInterval(interval);
+    };
+  }, [isAuthenticated, refreshData, wsConnected, hasActiveTasks]);
 
   useEffect(() => {
-    refreshData();
-    // Refresh every 10 seconds
-    const interval = setInterval(refreshData, 10000);
-    return () => clearInterval(interval);
-  }, [refreshData]);
+    if (!selectedAgentForTimeline) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedAgentForTimeline(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [selectedAgentForTimeline]);
 
   // ── Computed stats ─────────────────────────────────────────
   const totalAgents = stats?.registeredAgents ?? agents.length;
@@ -382,11 +484,22 @@ export default function AgentsDashboardPage() {
     }
   };
 
-  const handleRejectAction = (details?: ActionApprovalDetails) => {
+  const handleRejectAction = async (details?: ActionApprovalDetails) => {
     setIsApprovalOpen(false);
-    toast.error('Action rejected', {
-      description: `Operator terminated task '${details?.actionType || 'Action'}'.`,
-    });
+    const pendingTask = tasks.find((t) => t.status === 'AWAITING_APPROVAL' || t.status === 'IDLE');
+    if (pendingTask && apiAvailable) {
+      try {
+        await cancelTask(pendingTask.id);
+        toast.info('Task cancelled', { description: `Task ${pendingTask.id.slice(0, 8)}… cancelled.` });
+        await refreshData();
+      } catch (err: any) {
+        toast.error('Cancellation failed', { description: err.message });
+      }
+    } else {
+      toast.error('Action rejected', {
+        description: `Operator terminated task '${details?.actionType || 'Action'}'.`,
+      });
+    }
   };
 
   // ── Timeline data for selected agent ───────────────────────
@@ -504,13 +617,20 @@ export default function AgentsDashboardPage() {
             </div>
           </div>
 
-          <div
+          <button
+            type="button"
+            disabled={pendingApproval === 0}
+            aria-label={
+              pendingApproval > 0
+                ? `Review ${pendingApproval} tasks pending human approval`
+                : 'No tasks pending approval'
+            }
             onClick={() => pendingApproval > 0 && setIsApprovalOpen(true)}
             className={cn(
-              'rounded-xl border p-4 sm:p-5 flex items-center justify-between shadow-sm transition-all',
+              'w-full text-left rounded-xl border p-4 sm:p-5 flex items-center justify-between shadow-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400',
               pendingApproval > 0
                 ? 'cursor-pointer border-amber-500/40 bg-amber-500/5 hover:border-amber-500/60'
-                : 'border-border bg-card'
+                : 'border-border bg-card cursor-default'
             )}
           >
             <div className="space-y-1">
@@ -519,16 +639,20 @@ export default function AgentsDashboardPage() {
               <p className="text-[11px] text-amber-300/80">Requires human intervention</p>
             </div>
             <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/15 text-amber-400">
-              <AlertTriangle className="h-5 w-5" />
+              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             </div>
-          </div>
+          </button>
         </section>
 
         {/* Filter and Search Bar */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-card/60 border border-border/80 p-3 rounded-xl">
           <div className="relative flex-1">
-            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+            <label htmlFor="agents-search-input" className="sr-only">
+              Search agents by name, capability, or domain
+            </label>
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" aria-hidden="true" />
             <input
+              id="agents-search-input"
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -538,10 +662,11 @@ export default function AgentsDashboardPage() {
             {searchQuery && (
               <button
                 type="button"
+                aria-label="Clear agent search"
                 onClick={() => setSearchQuery('')}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
@@ -657,6 +782,7 @@ export default function AgentsDashboardPage() {
             className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
             role="dialog"
             aria-modal="true"
+            aria-labelledby="agent-timeline-modal-title"
           >
             <motion.div
               initial={{ opacity: 0 }}
@@ -664,6 +790,7 @@ export default function AgentsDashboardPage() {
               exit={{ opacity: 0 }}
               onClick={() => setSelectedAgentForTimeline(null)}
               className="fixed inset-0 bg-background/80 backdrop-blur-sm"
+              aria-hidden="true"
             />
 
             <motion.div
@@ -680,7 +807,7 @@ export default function AgentsDashboardPage() {
                     })}
                   </div>
                   <div>
-                    <h3 className="font-bold text-base text-foreground">
+                    <h3 id="agent-timeline-modal-title" className="font-bold text-base text-foreground">
                       {selectedAgentForTimeline.name} Timeline
                     </h3>
                     <p className="text-xs text-muted-foreground">
@@ -690,14 +817,78 @@ export default function AgentsDashboardPage() {
                 </div>
                 <button
                   type="button"
+                  aria-label="Close timeline modal"
                   onClick={() => setSelectedAgentForTimeline(null)}
-                  className="rounded-lg p-1.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  className="rounded-lg p-1.5 text-muted-foreground hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 >
-                  <X className="h-5 w-5" />
+                  <X className="h-5 w-5" aria-hidden="true" />
                 </button>
               </div>
 
-              <div className="flex-1 overflow-y-auto pr-1">
+              <div className="flex-1 overflow-y-auto pr-1 space-y-4">
+                {(() => {
+                  const agentKey = selectedAgentForTimeline.id.toUpperCase().replace(/-/g, '_');
+                  const activeAgentTasks = tasks.filter(
+                    (t) =>
+                      t.agentType === agentKey &&
+                      (t.status === 'RUNNING' || t.status === 'AWAITING_APPROVAL' || t.status === 'IDLE'),
+                  );
+                  if (!apiAvailable || activeAgentTasks.length === 0) return null;
+                  return (
+                    <div className="rounded-xl border border-border/70 bg-secondary/30 p-3 space-y-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Active & Pending Tasks ({activeAgentTasks.length})
+                      </span>
+                      {activeAgentTasks.map((t) => (
+                        <div
+                          key={t.id}
+                          className="flex items-center justify-between gap-2 text-xs bg-card/60 rounded-lg px-2.5 py-2 border border-border/50"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono text-[10px] text-primary uppercase mr-2">
+                              {t.status}
+                            </span>
+                            <span className="text-foreground truncate">{t.goal}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {t.status === 'AWAITING_APPROVAL' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await approveTask(t.id);
+                                    toast.success('Task approved and queued');
+                                    await refreshData();
+                                  } catch (err: any) {
+                                    toast.error('Approval failed', { description: err.message });
+                                  }
+                                }}
+                                className="rounded-md bg-emerald-500/20 text-emerald-400 px-2 py-1 text-[10px] font-semibold hover:bg-emerald-500/30"
+                              >
+                                Approve
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await cancelTask(t.id);
+                                  toast.info('Task cancelled');
+                                  await refreshData();
+                                } catch (err: any) {
+                                  toast.error('Cancellation failed', { description: err.message });
+                                }
+                              }}
+                              className="rounded-md bg-rose-500/20 text-rose-400 px-2 py-1 text-[10px] font-semibold hover:bg-rose-500/30"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
                 <TaskTimeline tasks={selectedAgentTimeline} />
               </div>
 

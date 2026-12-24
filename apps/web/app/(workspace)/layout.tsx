@@ -1,8 +1,16 @@
 'use client';
 
 import * as React from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
+import { Loader2 } from 'lucide-react';
 import { useUIStore } from '@/lib/stores/ui-store';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import { useConversationsStore } from '@/lib/stores/conversations-store';
+import {
+  getWorkspaceSocket,
+  subscribeAgentEvents,
+} from '@/lib/ws/socket-client';
 import { Sidebar } from '@/components/workspace/sidebar';
 import { WorkspaceHeader } from '@/components/workspace/workspace-header';
 import { MobileNav } from '@/components/workspace/mobile-nav';
@@ -14,7 +22,64 @@ export default function WorkspaceLayout({
 }: {
   children: React.ReactNode;
 }) {
+  const router = useRouter();
+  const pathname = usePathname();
   const sidebarOpen = useUIStore((state) => state.sidebarOpen);
+  const { initialized, isAuthenticated, initialize } = useAuthStore();
+  const { loadWorkspaceData, refreshNotifications, reset } =
+    useConversationsStore();
+
+  React.useEffect(() => {
+    initialize();
+  }, [initialize]);
+
+  React.useEffect(() => {
+    if (!initialized) return;
+    if (!isAuthenticated) {
+      reset();
+      const target = pathname ? `?redirect=${encodeURIComponent(pathname)}` : '';
+      router.replace(`/login${target}`);
+      return;
+    }
+
+    loadWorkspaceData();
+    getWorkspaceSocket();
+    const unsubscribe = subscribeAgentEvents({
+      onUpdate: () => {
+        refreshNotifications().catch(() => undefined);
+      },
+      onApprovalRequired: () => {
+        refreshNotifications().catch(() => undefined);
+      },
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [
+    initialized,
+    isAuthenticated,
+    pathname,
+    router,
+    loadWorkspaceData,
+    refreshNotifications,
+    reset,
+  ]);
+
+  if (!initialized || !isAuthenticated) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-background text-foreground">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <Loader2 className="h-7 w-7 animate-spin text-primary" />
+          <p className="text-xs font-mono text-muted-foreground">
+            {!initialized
+              ? 'Restoring authenticated session...'
+              : 'Redirecting to sign in...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <TooltipProvider delayDuration={300}>

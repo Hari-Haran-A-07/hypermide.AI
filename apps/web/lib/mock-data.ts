@@ -15,6 +15,24 @@ export interface ChatMessage {
   modelId?: string;
   attachments?: ChatAttachment[];
   status?: 'sent' | 'delivered' | 'streaming';
+  routedIntent?: string;
+  routingReason?: string;
+  fallbackDisabled?: boolean;
+  knowledgeSources?: Array<{
+    sourceType: string;
+    sourceId: string;
+    title: string;
+    excerpt?: string;
+    score: number;
+    chunkIndex?: number;
+  }>;
+  latencyMs?: number;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    costUsd?: number;
+  };
 }
 
 export interface Conversation {

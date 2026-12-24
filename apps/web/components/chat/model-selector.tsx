@@ -28,6 +28,7 @@ import {
   formatCost,
 } from '@/lib/models';
 import { useUIStore } from '@/lib/stores/ui-store';
+import { useConversationsStore } from '@/lib/stores/conversations-store';
 
 interface ModelSelectorProps {
   align?: 'start' | 'center' | 'end';
@@ -37,13 +38,22 @@ interface ModelSelectorProps {
 }
 
 const PROVIDER_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  hypermind: Cpu,
   anthropic: Brain,
   openai: Sparkles,
   google: Compass,
   deepseek: Zap,
   nvidia: Cpu,
-  'open-weight': Layers,
+  'openai-compat': Layers,
   mistral: Flame,
+};
+
+const FRONTEND_TO_BACKEND_PROVIDER: Record<string, string> = {
+  anthropic: 'ANTHROPIC',
+  openai: 'OPENAI',
+  google: 'GOOGLE',
+  deepseek: 'DEEPSEEK',
+  'openai-compat': 'CUSTOM',
 };
 
 type TabFilter = 'all' | 'reasoning' | 'code' | 'vision' | 'fast';
@@ -68,6 +78,8 @@ export function ModelSelector({
     modelSelectorOpen,
     setModelSelectorOpen,
   } = useUIStore();
+  const backendModels = useConversationsStore((s) => s.backendModels);
+  const backendProviders = useConversationsStore((s) => s.backendProviders);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<TabFilter>('all');
@@ -194,8 +206,12 @@ export function ModelSelector({
 
             {/* Search Input */}
             <div className="relative">
+              <label htmlFor="model-selector-search" className="sr-only">
+                Search models, providers, or capabilities
+              </label>
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
               <input
+                id="model-selector-search"
                 type="text"
                 placeholder="Search models, providers, or capabilities..."
                 value={searchQuery}
@@ -210,6 +226,7 @@ export function ModelSelector({
               {searchQuery && (
                 <button
                   type="button"
+                  aria-label="Clear model search"
                   onClick={() => setSearchQuery('')}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                 >
@@ -261,38 +278,59 @@ export function ModelSelector({
             ) : (
               groupedByProvider.map((group) => {
                 const GroupIcon = PROVIDER_ICONS[group.providerId] || Sparkles;
+                const backendProviderKey = FRONTEND_TO_BACKEND_PROVIDER[group.providerId];
+                const providerHealth = backendProviderKey
+                  ? backendProviders.find((p) => p.provider === backendProviderKey)
+                  : undefined;
 
                 return (
                   <div key={group.providerId} className="space-y-1.5">
                     {/* Provider Header */}
-                    <div className="flex items-center gap-2 px-1 py-0.5">
-                      <GroupIcon className="w-3.5 h-3.5 text-muted-foreground" />
-                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                        {group.providerName}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 px-1 py-0.5">
+                      <div className="flex items-center gap-2">
+                        <GroupIcon className="w-3.5 h-3.5 text-muted-foreground" />
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          {group.providerName}
+                        </span>
+                      </div>
+                      {providerHealth && (
+                        <span
+                          className={cn(
+                            'text-[10px] font-mono px-1.5 py-0.5 rounded',
+                            providerHealth.circuitOpen
+                              ? 'bg-rose-500/15 text-rose-400'
+                              : providerHealth.configured
+                                ? 'bg-emerald-500/10 text-emerald-400'
+                                : 'bg-muted text-muted-foreground'
+                          )}
+                        >
+                          {providerHealth.circuitOpen
+                            ? 'Circuit Open'
+                            : providerHealth.configured
+                              ? providerHealth.avgLatencyMs
+                                ? `Healthy · ${providerHealth.avgLatencyMs}ms`
+                                : 'Healthy'
+                              : 'Key Unset'}
+                        </span>
+                      )}
                     </div>
 
                     {/* Models within Provider */}
                     <div className="space-y-1.5">
                       {group.models.map((model) => {
                         const isSelected = model.id === selectedModelId;
-                        const ModelIcon = PROVIDER_ICONS[model.provider] || Sparkles;
+                        const backendInfo = backendModels.find(
+                          (b) => b.model === model.apiModelId
+                        );
 
                         return (
-                          <div
+                          <button
                             key={model.id}
-                            role="button"
-                            tabIndex={0}
+                            type="button"
                             onClick={() => handleSelectModel(model.id)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                handleSelectModel(model.id);
-                              }
-                            }}
                             className={cn(
                               'group relative w-full text-left p-3 rounded-xl transition-all duration-200 cursor-pointer',
-                              'border border-border/50 bg-background/40 hover:bg-muted/50',
+                              'border border-border/50 bg-background/40 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
                               isSelected && [
                                 'border-primary ring-1 ring-primary/40 bg-primary/10 hover:bg-primary/15',
                                 'shadow-glow',
@@ -329,6 +367,19 @@ export function ModelSelector({
                                     {model.badge && (
                                       <span className="text-[10px] font-medium px-1.5 py-0.2 rounded bg-muted text-muted-foreground border border-border/50">
                                         {model.badge}
+                                      </span>
+                                    )}
+
+                                    {backendInfo !== undefined && (
+                                      <span
+                                        className={cn(
+                                          'text-[10px] font-mono px-1.5 py-0.2 rounded',
+                                          backendInfo.configured
+                                            ? 'bg-emerald-500/15 text-emerald-400'
+                                            : 'bg-muted text-muted-foreground'
+                                        )}
+                                      >
+                                        {backendInfo.configured ? 'Configured' : 'Key Unset'}
                                       </span>
                                     )}
 
@@ -385,7 +436,7 @@ export function ModelSelector({
                                 )}
                               </div>
                             </div>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>

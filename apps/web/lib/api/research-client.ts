@@ -1,34 +1,14 @@
 // ───────────────────────────────────────────────────────────
-// HYPERMIND AI — Day 6: Deep Research & Memory API Client
+// HYPERMIND AI — Day 6/7: Deep Research & Memory API Client
 // ───────────────────────────────────────────────────────────
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
-
-function getHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (typeof window !== 'undefined') {
-    const token = localStorage.getItem('hypermind_access_token');
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-  }
-  return headers;
-}
-
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}/api/v1${path}`, {
-    ...options,
-    headers: {
-      ...getHeaders(),
-      ...(options?.headers ?? {}),
-    },
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.message ?? `API error ${res.status}`);
-  }
-  return res.json();
-}
+import {
+  API_BASE,
+  apiFetch,
+  buildAuthHeaders,
+  getRefreshToken,
+  refreshAccessToken,
+} from './api-client';
 
 // ── Research DTOs ───────────────────────────────────────────
 
@@ -76,6 +56,7 @@ export interface ResearchSourceDTO {
   url?: string;
   snippet: string;
   reliability: number;
+  credibilityTier?: 'high' | 'medium' | 'low';
   accessedAt: string;
   suspiciousContentFlagged?: boolean;
 }
@@ -86,7 +67,9 @@ export interface ResearchFindingDTO {
   category: 'fact' | 'claim' | 'analysis' | 'uncertain';
   verified: boolean;
   confidence: number;
+  credibilityTier?: 'high' | 'medium' | 'low';
   supportingSourceIds: string[];
+  supportingSourceCount?: number;
   agentType: string;
   notes?: string;
 }
@@ -115,6 +98,9 @@ export interface ResearchReportDTO {
   domain: ResearchDomain;
   executive_summary: string;
   findings: ResearchFindingDTO[];
+  verifiedFacts?: ResearchFindingDTO[];
+  assumptions?: ResearchFindingDTO[];
+  unresolvedFindings?: ResearchFindingDTO[];
   sources: ResearchSourceDTO[];
   contradictions: ResearchContradictionDTO[];
   verification: ResearchVerificationSummaryDTO;
@@ -285,9 +271,17 @@ export async function exportResearchReport(
   id: string,
   format: 'markdown' | 'json' = 'markdown',
 ): Promise<{ content: string; filename: string }> {
-  const res = await fetch(`${API_BASE}/api/v1/research/${id}/export?format=${format}`, {
-    headers: getHeaders(),
+  let res = await fetch(`${API_BASE}/api/v1/research/${id}/export?format=${format}`, {
+    headers: buildAuthHeaders(),
   });
+  if (res.status === 401 && getRefreshToken()) {
+    const nextToken = await refreshAccessToken();
+    if (nextToken) {
+      res = await fetch(`${API_BASE}/api/v1/research/${id}/export?format=${format}`, {
+        headers: { ...buildAuthHeaders(), Authorization: `Bearer ${nextToken}` },
+      });
+    }
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.message ?? `Export failed (${res.status})`);
@@ -301,6 +295,10 @@ export async function exportResearchReport(
 
 export async function fetchMemoryProfile(): Promise<MemoryProfileDTO> {
   return apiFetch<MemoryProfileDTO>('/memory/profile');
+}
+
+export async function fetchMemorySummary(): Promise<{ summary: string }> {
+  return apiFetch<{ summary: string }>('/memory/summary');
 }
 
 export async function fetchMemories(params?: {

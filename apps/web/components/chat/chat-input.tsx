@@ -17,6 +17,42 @@ import { cn } from '@/lib/utils';
 import { ModelSelector } from '@/components/chat/model-selector';
 import { useUIStore } from '@/lib/stores/ui-store';
 import { getModelById, getDefaultModel } from '@/lib/models';
+import { toast } from 'sonner';
+
+interface BrowserSpeechRecognitionEvent {
+  results: ArrayLike<ArrayLike<{ transcript: string }>>;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+const BCP47_MAP: Record<string, string> = {
+  en: 'en-US',
+  ta: 'ta-IN',
+  hi: 'hi-IN',
+  es: 'es-ES',
+  fr: 'fr-FR',
+  de: 'de-DE',
+  pt: 'pt-BR',
+  ar: 'ar-SA',
+  zh: 'zh-CN',
+  ja: 'ja-JP',
+  ko: 'ko-KR',
+  bn: 'bn-IN',
+  te: 'te-IN',
+  ml: 'ml-IN',
+  kn: 'kn-IN',
+  mr: 'mr-IN',
+  ur: 'ur-PK',
+};
 
 export interface ChatAttachmentItem {
   id: string;
@@ -32,6 +68,9 @@ interface ChatInputProps {
   placeholder?: string;
   className?: string;
   disabled?: boolean;
+  assistantName?: string;
+  language?: string;
+  direction?: 'ltr' | 'rtl';
 }
 
 export function ChatInput({
@@ -41,13 +80,18 @@ export function ChatInput({
   placeholder,
   className,
   disabled = false,
+  assistantName,
+  language = 'en',
+  direction = 'ltr',
 }: ChatInputProps) {
   const [content, setContent] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachmentItem[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
 
   const selectedModelId = useUIStore((state) => state.selectedModelId);
   const currentModel = getModelById(selectedModelId) || getDefaultModel();
@@ -142,35 +186,104 @@ export function ChatInput({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+    };
+  }, []);
+
   const toggleRecording = () => {
     if (isRecording) {
+      recognitionRef.current?.stop();
       setIsRecording(false);
-    } else {
-      setIsRecording(true);
-      // Simulate speech recognition preview after short delay
-      setTimeout(() => {
-        setContent((prev) =>
-          prev
-            ? `${prev} How can we optimize this distributed system for low latency?`
-            : 'How can we optimize this distributed system for low latency?'
-        );
+      return;
+    }
+
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => BrowserSpeechRecognition;
+      webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+    };
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    if (!SpeechRecCtor) {
+      const msg =
+        'Browser speech recognition is unavailable here and server STT providers are not configured. Please type your prompt below.';
+      setVoiceNotice(msg);
+      toast.info('Speech input unavailable', { description: msg });
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecCtor();
+      recognition.lang = BCP47_MAP[language.toLowerCase()] ?? 'en-US';
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          setContent((prev) => (prev ? `${prev} ${transcript}` : transcript));
+          setVoiceNotice(null);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        const msg =
+          event.error === 'not-allowed'
+            ? 'Microphone permission was denied. Enable mic permission or continue with text input.'
+            : `Speech recognition could not complete (${event.error}). Continue with text input.`;
+        setVoiceNotice(msg);
         setIsRecording(false);
-      }, 2500);
+        toast.error('Voice capture unavailable', { description: msg });
+      };
+
+      recognition.onend = () => {
+        setIsRecording(false);
+      };
+
+      recognitionRef.current = recognition;
+      setVoiceNotice(null);
+      setIsRecording(true);
+      recognition.start();
+    } catch {
+      setIsRecording(false);
+      const msg =
+        'Unable to access microphone speech recognizer; please continue with text input.';
+      setVoiceNotice(msg);
+      toast.error('Voice input failed', { description: msg });
     }
   };
 
   const canSubmit = (content.trim().length > 0 || attachments.length > 0) && !disabled;
   const computedPlaceholder =
     placeholder ||
-    `Ask ${currentModel.name} anything, paste code, or type / for commands...`;
+    `Ask ${assistantName || currentModel.name} anything in any language, paste code, or type /...`;
 
   return (
     <div
+      dir={direction}
       className={cn('relative w-full max-w-4xl mx-auto', className)}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {voiceNotice && (
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+        >
+          <span>{voiceNotice}</span>
+          <button
+            type="button"
+            onClick={() => setVoiceNotice(null)}
+            aria-label="Dismiss voice notice"
+            className="text-amber-300 hover:text-amber-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {/* Hidden file input */}
       <input
         ref={fileInputRef}

@@ -3,7 +3,6 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useRouter, usePathname } from 'next/navigation';
-import { motion, AnimatePresence } from 'framer-motion';
 import {
   Plus,
   Search,
@@ -16,21 +15,19 @@ import {
   Pencil,
   Trash2,
   Settings,
-  Sparkles,
   Zap,
   MessageSquare,
   Bot,
   Clapperboard,
   Microscope,
+  Database,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { cn, formatRelativeTime } from '@/lib/utils';
 import { useUIStore } from '@/lib/stores/ui-store';
-import {
-  mockConversations,
-  mockUser,
-  groupConversations,
-  type ConversationItem,
-} from '@/lib/mock-data';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import { useConversationsStore } from '@/lib/stores/conversations-store';
+import { groupConversations, type Conversation } from '@/lib/mock-data';
 import { getModelById } from '@/lib/models';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -49,31 +46,12 @@ interface WorkspaceNavItem {
 }
 
 const workspaceNavItems: WorkspaceNavItem[] = [
-  {
-    label: 'Chat',
-    href: '/chat',
-    icon: MessageSquare,
-  },
-  {
-    label: 'Agents',
-    href: '/agents',
-    icon: Bot,
-  },
-  {
-    label: 'Deep Research',
-    href: '/research',
-    icon: Microscope,
-  },
-  {
-    label: 'Creative Studio',
-    href: '/studio',
-    icon: Clapperboard,
-  },
-  {
-    label: 'Settings',
-    href: '/settings',
-    icon: Settings,
-  },
+  { label: 'Chat', href: '/chat', icon: MessageSquare },
+  { label: 'Agents', href: '/agents', icon: Bot },
+  { label: 'Deep Research', href: '/research', icon: Microscope },
+  { label: 'Knowledge Hub', href: '/knowledge', icon: Database },
+  { label: 'Creative Studio', href: '/studio', icon: Clapperboard },
+  { label: 'Settings', href: '/settings', icon: Settings },
 ];
 
 interface SidebarProps {
@@ -82,65 +60,88 @@ interface SidebarProps {
   isMobile?: boolean;
 }
 
+function getInitials(name?: string, email?: string): string {
+  const source = name?.trim() || email?.trim() || 'HM';
+  const parts = source.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
 export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarProps) {
   const router = useRouter();
   const pathname = usePathname();
 
   const {
-    sidebarOpen,
     toggleSidebar,
     setCommandMenuOpen,
     activeConversationId,
     setActiveConversationId,
   } = useUIStore();
 
-  const [conversations, setConversations] =
-    React.useState<ConversationItem[]>(mockConversations);
+  const user = useAuthStore((s) => s.user);
+  const {
+    conversations,
+    renameConversation,
+    removeConversation,
+    isLoading,
+  } = useConversationsStore();
+
   const [editingId, setEditingId] = React.useState<string | null>(null);
   const [editTitle, setEditTitle] = React.useState('');
 
-  // Handle New Chat action
   const handleNewChat = () => {
     setActiveConversationId(null);
-    if (onItemSelect) onItemSelect();
+    onItemSelect?.();
     router.push('/chat');
   };
 
-  // Select conversation
   const handleSelectConversation = (id: string) => {
     setActiveConversationId(id);
-    if (onItemSelect) onItemSelect();
-    router.push('/chat');
+    onItemSelect?.();
+    router.push(`/chat/${id}`);
   };
 
-  // Delete conversation
-  const handleDeleteConversation = (id: string, e: React.MouseEvent) => {
+  const handleDeleteConversation = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setConversations((prev) => prev.filter((c) => c.id !== id));
-    if (activeConversationId === id) {
-      setActiveConversationId(null);
+    try {
+      await removeConversation(id);
+      if (activeConversationId === id || pathname === `/chat/${id}`) {
+        setActiveConversationId(null);
+        router.push('/chat');
+      }
+      toast.success('Conversation deleted');
+    } catch (err: unknown) {
+      toast.error('Failed to delete conversation', {
+        description: err instanceof Error ? err.message : undefined,
+      });
     }
   };
 
-  // Rename conversation trigger
-  const handleStartRename = (c: ConversationItem, e: React.MouseEvent) => {
+  const handleStartRename = (c: Conversation, e: React.MouseEvent) => {
     e.stopPropagation();
     setEditingId(c.id);
     setEditTitle(c.title);
   };
 
-  // Submit Rename
-  const handleSaveRename = (id: string) => {
-    if (editTitle.trim()) {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === id ? { ...c, title: editTitle.trim() } : c))
-      );
-    }
+  const handleSaveRename = async (id: string) => {
+    const trimmed = editTitle.trim();
     setEditingId(null);
+    if (!trimmed) return;
+    try {
+      await renameConversation(id, trimmed);
+    } catch (err: unknown) {
+      toast.error('Failed to rename conversation', {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
   };
 
-  // Group conversations into 4 sections using shared groupConversations helper
-  const grouped = React.useMemo(() => groupConversations(conversations), [conversations]);
+  const grouped = React.useMemo(
+    () => groupConversations(conversations),
+    [conversations],
+  );
 
   const sections = [
     { id: 'pinned', title: 'Pinned Threads', icon: Star, items: grouped.pinned, iconColor: 'text-amber-400' },
@@ -149,12 +150,16 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
     { id: 'older', title: 'Older', icon: Archive, items: grouped.older, iconColor: 'text-muted-foreground' },
   ];
 
+  const userName = user?.name || 'HYPERMIND User';
+  const userPlan = user?.subscription?.tier ? `${user.subscription.tier} Plan` : 'FREE Plan';
+  const userInitials = getInitials(user?.name, user?.email);
+
   return (
     <div
       className={cn(
         'flex flex-col h-full bg-card border-r border-border text-foreground select-none relative',
         isMobile ? 'w-full' : 'w-[280px] shrink-0',
-        className
+        className,
       )}
     >
       {/* 1. Header: HYPERMIND Wordmark + Collapse button */}
@@ -190,14 +195,13 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
 
       {/* 2. Primary Actions: New Chat Button & Search Bar */}
       <div className="p-3 space-y-2 shrink-0">
-        {/* New Chat Button */}
         <button
           type="button"
           onClick={handleNewChat}
           className={cn(
             'flex items-center justify-between w-full h-10 px-3.5 rounded-xl font-medium text-xs sm:text-sm transition-all duration-200',
             'bg-primary text-primary-foreground shadow-sm shadow-primary/25 hover:bg-primary/90 active:scale-[0.98]',
-            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2'
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
           )}
         >
           <div className="flex items-center gap-2">
@@ -209,14 +213,13 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
           </span>
         </button>
 
-        {/* Search Bar / Command Palette Trigger */}
         <button
           type="button"
           onClick={() => setCommandMenuOpen(true)}
           className={cn(
             'flex items-center justify-between w-full h-9 px-3 rounded-xl text-xs text-muted-foreground transition-colors',
             'border border-border/80 bg-background/50 hover:bg-muted/80 hover:text-foreground hover:border-border',
-            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary'
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
           )}
         >
           <div className="flex items-center gap-2">
@@ -244,7 +247,7 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
                 'flex items-center gap-2.5 w-full h-9 px-3 rounded-xl text-xs sm:text-sm transition-all duration-150',
                 isActive
                   ? 'bg-accent/40 text-foreground font-medium'
-                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               )}
             >
               <Icon className="h-4 w-4 shrink-0" />
@@ -254,19 +257,23 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
         })}
       </nav>
 
-      {/* Subtle Separator */}
       <div className="mx-3 my-2 border-t border-border/60 shrink-0" role="separator" />
 
       {/* 4. Conversation List grouped by sections */}
       <ScrollArea className="flex-1 px-3 py-1">
         <div className="space-y-4 pb-4">
+          {!isLoading && conversations.length === 0 && (
+            <p className="px-2 py-4 text-center text-[11px] text-muted-foreground">
+              No saved conversations yet. Start a new chat above.
+            </p>
+          )}
+
           {sections.map((section) => {
             if (section.items.length === 0) return null;
             const SectionIcon = section.icon;
 
             return (
               <div key={section.id} className="space-y-1">
-                {/* Section Header */}
                 <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground">
                   <SectionIcon className={cn('h-3.5 w-3.5 shrink-0', section.iconColor)} />
                   <span className="uppercase tracking-wider text-[10px] font-semibold">
@@ -277,36 +284,36 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
                   </span>
                 </div>
 
-                {/* Section Items */}
                 <div className="space-y-0.5">
                   {section.items.map((conv) => {
-                    const isActive = activeConversationId === conv.id;
+                    const isActive =
+                      activeConversationId === conv.id ||
+                      pathname === `/chat/${conv.id}`;
                     const modelInfo = getModelById(conv.modelId);
                     const isEditing = editingId === conv.id;
 
                     return (
                       <div
                         key={conv.id}
-                        onClick={() => handleSelectConversation(conv.id)}
                         className={cn(
-                          'group relative flex items-center justify-between w-full px-2.5 py-2 rounded-xl text-xs cursor-pointer transition-all duration-150',
+                          'group relative flex items-center justify-between w-full px-2.5 py-2 rounded-xl text-xs transition-all duration-150',
                           isActive
                             ? 'bg-accent/40 text-foreground font-medium border-l-2 border-primary shadow-xs'
-                            : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground border-l-2 border-transparent'
+                            : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground border-l-2 border-transparent',
                         )}
                       >
-                        {/* Conversation Details */}
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1 pr-1">
-                          {/* Model Badge Dot */}
-                          <span
-                            className="h-2 w-2 rounded-full shrink-0 shadow-xs"
-                            style={{ backgroundColor: modelInfo.iconColor }}
-                            title={`Engine: ${modelInfo.name}`}
-                          />
-
-                          {/* Editable or Static Title */}
-                          {isEditing ? (
+                        {isEditing ? (
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1 pr-1">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0 shadow-xs"
+                              style={{ backgroundColor: modelInfo.iconColor }}
+                              aria-hidden="true"
+                            />
+                            <label htmlFor={`rename-${conv.id}`} className="sr-only">
+                              Rename conversation title
+                            </label>
                             <input
+                              id={`rename-${conv.id}`}
                               type="text"
                               autoFocus
                               value={editTitle}
@@ -316,10 +323,20 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
                                 if (e.key === 'Escape') setEditingId(null);
                               }}
                               onBlur={() => handleSaveRename(conv.id)}
-                              onClick={(e) => e.stopPropagation()}
                               className="h-6 w-full rounded bg-background px-1.5 text-xs text-foreground outline-none border border-primary"
                             />
-                          ) : (
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectConversation(conv.id)}
+                            className="flex items-center gap-2.5 min-w-0 flex-1 pr-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-md"
+                          >
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0 shadow-xs"
+                              style={{ backgroundColor: modelInfo.iconColor }}
+                              title={`Engine: ${modelInfo.name}`}
+                            />
                             <div className="flex flex-col min-w-0 flex-1">
                               <span className="truncate text-foreground/90 group-hover:text-foreground">
                                 {conv.title}
@@ -328,26 +345,25 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
                                 {formatRelativeTime(conv.updatedAt)}
                               </span>
                             </div>
-                          )}
-                        </div>
+                          </button>
+                        )}
 
-                        {/* 3-Dot Hover Menu */}
                         {!isEditing && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0 ml-1"
-                          >
+                          <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0 ml-1">
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
                                 <button
                                   type="button"
-                                  aria-label="Conversation options"
+                                  aria-label={`Options for ${conv.title}`}
                                   className="h-6 w-6 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-background/80 transition-colors"
                                 >
                                   <MoreHorizontal className="h-3.5 w-3.5" />
                                 </button>
                               </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end" className="w-36 bg-card border-border shadow-lg p-1">
+                              <DropdownMenuContent
+                                align="end"
+                                className="w-36 bg-card border-border shadow-lg p-1"
+                              >
                                 <DropdownMenuItem
                                   onClick={(e) => handleStartRename(conv, e)}
                                   className="gap-2 text-xs cursor-pointer text-foreground"
@@ -386,23 +402,24 @@ export function Sidebar({ onItemSelect, className, isMobile = false }: SidebarPr
             className="flex items-center gap-2.5 min-w-0 flex-1 p-1 rounded-xl hover:bg-muted/70 transition-colors group"
           >
             <Avatar className="h-8 w-8 border border-border/80 group-hover:border-primary/50 transition-colors">
-              <AvatarImage src={mockUser.avatar} alt={mockUser.name} />
+              {user?.avatarUrl ? (
+                <AvatarImage src={user.avatarUrl} alt={userName} />
+              ) : null}
               <AvatarFallback className="bg-primary/20 text-primary font-semibold text-xs">
-                {mockUser.fallback}
+                {userInitials}
               </AvatarFallback>
             </Avatar>
 
             <div className="flex flex-col min-w-0 flex-1 text-left">
               <span className="text-xs font-semibold text-foreground truncate group-hover:text-primary transition-colors">
-                {mockUser.name}
+                {userName}
               </span>
               <span className="text-[10px] text-muted-foreground truncate font-mono">
-                {mockUser.plan}
+                {userPlan}
               </span>
             </div>
           </Link>
 
-          {/* Settings Gear shortcut */}
           <Link
             href="/settings"
             onClick={() => onItemSelect?.()}

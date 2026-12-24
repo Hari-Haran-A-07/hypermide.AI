@@ -42,6 +42,13 @@ export interface AIModel {
 
 export const PROVIDERS: ModelProvider[] = [
   {
+    id: 'hypermind',
+    name: 'HYPERMIND Router',
+    icon: 'Cpu',
+    color: '#10B981',
+    description: 'Intelligent task-aware routing across healthy configured AI providers with automatic failover.',
+  },
+  {
     id: 'anthropic',
     name: 'Anthropic',
     icon: 'Brain',
@@ -79,6 +86,29 @@ export const PROVIDERS: ModelProvider[] = [
 ];
 
 export const MODELS: AIModel[] = [
+  // ── Smart Auto Router ──────────────────────────────────────────────────
+  {
+    id: 'auto',
+    apiModelId: 'auto',
+    name: 'HyperMind Auto Router',
+    provider: 'hypermind',
+    providerName: 'HYPERMIND Router',
+    description: 'Classifies prompt intent and automatically routes to the optimal healthy configured provider.',
+    contextWindow: 'Dynamic',
+    contextWindowTokens: 200_000,
+    maxOutputTokens: 8192,
+    capabilities: ['reasoning', 'code', 'fast', 'general'],
+    costPer1MInput: 0,
+    costPer1MOutput: 0,
+    status: 'available',
+    iconColor: '#10B981',
+    badgeColor: '#10B981',
+    badge: 'Auto Route',
+    isPopular: true,
+    supportsStreaming: true,
+    supportsSystemPrompt: true,
+  },
+
   // ── Anthropic ──────────────────────────────────────────────────────────
   {
     id: 'claude-sonnet-4',
@@ -333,6 +363,9 @@ export function getDefaultModel(): AIModel {
 
 export function getModelById(id?: string): AIModel {
   if (!id) return getDefaultModel();
+  if (id === 'hypermind-auto') {
+    return MODELS.find((model) => model.id === 'auto') || getDefaultModel();
+  }
   return MODELS.find((model) => model.id === id) || getDefaultModel();
 }
 

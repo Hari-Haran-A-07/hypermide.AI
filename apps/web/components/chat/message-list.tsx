@@ -13,11 +13,13 @@ interface MessageListProps {
   onRegenerate?: (messageId: string) => void;
   onEdit?: (messageId: string, newContent: string) => void;
   className?: string;
+  assistantName?: string;
+  dir?: 'ltr' | 'rtl';
 }
 
 function formatGroupDate(dateString: string): string {
   const date = new Date(dateString);
-  const now = new Date('2026-11-18T20:30:00Z');
+  const now = new Date();
   const isToday =
     date.getFullYear() === now.getFullYear() &&
     date.getMonth() === now.getMonth() &&
@@ -46,6 +48,8 @@ export function MessageList({
   onRegenerate,
   onEdit,
   className,
+  assistantName,
+  dir = 'ltr',
 }: MessageListProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -125,6 +129,8 @@ export function MessageList({
                   message={item.message}
                   onRegenerate={onRegenerate}
                   onEdit={onEdit}
+                  assistantName={assistantName}
+                  dir={dir}
                 />
               );
             })}

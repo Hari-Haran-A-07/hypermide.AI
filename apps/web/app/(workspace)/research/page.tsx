@@ -27,9 +27,17 @@ import {
   Scale,
   AlertCircle,
   Lock,
+  Pencil,
+  Check,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import {
+  subscribeAgentEvents,
+  subscribeTaskUpdates,
+} from '@/lib/ws/socket-client';
 import {
   startResearch,
   fetchResearchHistory,
@@ -39,8 +47,10 @@ import {
   exportResearchReport,
   fetchResearchCapabilities,
   fetchMemoryProfile,
+  fetchMemorySummary,
   fetchMemories,
   createMemory,
+  updateMemory,
   deleteMemory,
   searchMemories,
   type ResearchSessionDTO,
@@ -98,6 +108,7 @@ export default function DeepResearchPage() {
   const [consentGiven, setConsentGiven] = useState(false);
 
   // Live backend state (never fabricated)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const [capabilities, setCapabilities] = useState<ResearchCapabilitiesDTO | null>(null);
   const [history, setHistory] = useState<ResearchSessionDTO[]>([]);
   const [activeSession, setActiveSession] = useState<ResearchSessionDTO | null>(null);
@@ -107,12 +118,16 @@ export default function DeepResearchPage() {
 
   // Memory management state
   const [memoryProfile, setMemoryProfile] = useState<MemoryProfileDTO | null>(null);
+  const [memorySummary, setMemorySummary] = useState<string>('');
   const [memories, setMemories] = useState<MemoryEntryDTO[]>([]);
   const [memoryQuery, setMemoryQuery] = useState('');
   const [newMemoryContent, setNewMemoryContent] = useState('');
   const [newMemoryScope, setNewMemoryScope] = useState<MemoryEntryDTO['scope']>('LONG_TERM');
   const [newMemoryConsent, setNewMemoryConsent] = useState(true);
   const [loadingMemory, setLoadingMemory] = useState(false);
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editingMemoryText, setEditingMemoryText] = useState('');
+  const [savingMemoryEdit, setSavingMemoryEdit] = useState(false);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -144,12 +159,22 @@ export default function DeepResearchPage() {
   const loadMemoryData = useCallback(async () => {
     setLoadingMemory(true);
     try {
-      const [profile, list] = await Promise.all([
+      const [profile, list, sumRes] = await Promise.allSettled([
         fetchMemoryProfile(),
         fetchMemories({ limit: 30 }),
+        fetchMemorySummary(),
       ]);
-      setMemoryProfile(profile);
-      setMemories(list.memories);
+      if (profile.status === 'fulfilled') {
+        setMemoryProfile(profile.value);
+      }
+      if (list.status === 'fulfilled') {
+        setMemories(list.value.memories);
+      } else {
+        throw list.reason;
+      }
+      if (sumRes.status === 'fulfilled') {
+        setMemorySummary(sumRes.value.summary ?? '');
+      }
     } catch (err: any) {
       toast.error('Unable to load memory vault', { description: err.message });
     } finally {
@@ -158,22 +183,31 @@ export default function DeepResearchPage() {
   }, []);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      setLoadingInit(false);
+      return;
+    }
     loadWorkspaceData();
-  }, [loadWorkspaceData]);
+  }, [isAuthenticated, loadWorkspaceData]);
 
   useEffect(() => {
-    if (activeTab === 'memory') {
+    if (isAuthenticated && activeTab === 'memory') {
       loadMemoryData();
     }
-  }, [activeTab, loadMemoryData]);
+  }, [isAuthenticated, activeTab, loadMemoryData]);
 
-  // Poll active research session while in progress
+  // Real-time WebSocket subscription + visibility-aware fallback polling
   useEffect(() => {
-    if (!activeSession || !ACTIVE_STATUSES.has(activeSession.status)) return;
+    if (!isAuthenticated || !activeSession || !ACTIVE_STATUSES.has(activeSession.status)) {
+      return;
+    }
 
-    const timer = setInterval(async () => {
+    const sessionId = activeSession.id;
+    subscribeTaskUpdates(sessionId);
+
+    const refreshSession = async () => {
       try {
-        const latest = await fetchResearchDetail(activeSession.id);
+        const latest = await fetchResearchDetail(sessionId);
         setActiveSession(latest);
         if (!ACTIVE_STATUSES.has(latest.status)) {
           await loadWorkspaceData();
@@ -181,10 +215,32 @@ export default function DeepResearchPage() {
       } catch {
         // Keep polling cleanly on transient errors
       }
-    }, 2500);
+    };
 
-    return () => clearInterval(timer);
-  }, [activeSession, loadWorkspaceData]);
+    const unsubscribe = subscribeAgentEvents({
+      onUpdate: (evt) => {
+        if (evt.taskId === sessionId) {
+          refreshSession();
+        }
+      },
+      onApprovalRequired: (evt) => {
+        if (evt.researchId === sessionId || evt.taskId === sessionId) {
+          refreshSession();
+        }
+      },
+    });
+
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshSession();
+      }
+    }, 5000);
+
+    return () => {
+      unsubscribe();
+      clearInterval(timer);
+    };
+  }, [isAuthenticated, activeSession, loadWorkspaceData]);
 
   const handleStartResearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -286,13 +342,51 @@ export default function DeepResearchPage() {
     }
   };
 
+  const refreshMemoryProfileAndSummary = useCallback(async () => {
+    const [profileRes, summaryRes] = await Promise.allSettled([
+      fetchMemoryProfile(),
+      fetchMemorySummary(),
+    ]);
+    if (profileRes.status === 'fulfilled') setMemoryProfile(profileRes.value);
+    if (summaryRes.status === 'fulfilled') setMemorySummary(summaryRes.value.summary ?? '');
+  }, []);
+
   const handleDeleteMemory = async (id: string) => {
     try {
       await deleteMemory(id);
       setMemories((prev) => prev.filter((m) => m.id !== id));
       toast.success('Memory deleted');
+      refreshMemoryProfileAndSummary().catch(() => undefined);
     } catch (err: any) {
       toast.error('Delete failed', { description: err.message });
+    }
+  };
+
+  const handleStartEditMemory = (entry: MemoryEntryDTO) => {
+    setEditingMemoryId(entry.id);
+    setEditingMemoryText(entry.content);
+  };
+
+  const handleSaveMemoryEdit = async (id: string) => {
+    const trimmed = editingMemoryText.trim();
+    if (!trimmed) {
+      toast.error('Memory content cannot be empty');
+      return;
+    }
+    setSavingMemoryEdit(true);
+    try {
+      await updateMemory(id, { content: trimmed });
+      setMemories((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, content: trimmed } : m)),
+      );
+      setEditingMemoryId(null);
+      setEditingMemoryText('');
+      toast.success('Memory updated');
+      refreshMemoryProfileAndSummary().catch(() => undefined);
+    } catch (err: any) {
+      toast.error('Update failed', { description: err.message });
+    } finally {
+      setSavingMemoryEdit(false);
     }
   };
 
@@ -321,7 +415,15 @@ export default function DeepResearchPage() {
     }
   };
 
-  const report = activeSession?.report;
+  const report =
+    activeSession?.report &&
+    typeof activeSession.report === 'object' &&
+    Boolean(activeSession.report.verification) &&
+    Boolean(activeSession.report.metrics) &&
+    Array.isArray(activeSession.report.findings) &&
+    Array.isArray(activeSession.report.sources)
+      ? activeSession.report
+      : undefined;
 
   const configuredModelCount = useMemo(
     () => capabilities?.models.filter((m) => m.configured).length ?? 0,
@@ -496,8 +598,14 @@ export default function DeepResearchPage() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-muted-foreground">Depth</label>
+                    <label
+                      htmlFor="research-depth"
+                      className="text-[11px] font-medium text-muted-foreground"
+                    >
+                      Depth
+                    </label>
                     <select
+                      id="research-depth"
                       value={depth}
                       onChange={(e) => setDepth(e.target.value as ResearchDepth)}
                       className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
@@ -509,8 +617,14 @@ export default function DeepResearchPage() {
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-muted-foreground">Model Budget</label>
+                    <label
+                      htmlFor="research-budget"
+                      className="text-[11px] font-medium text-muted-foreground"
+                    >
+                      Model Budget
+                    </label>
                     <select
+                      id="research-budget"
                       value={modelBudget}
                       onChange={(e) => setModelBudget(e.target.value as any)}
                       className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
@@ -523,8 +637,14 @@ export default function DeepResearchPage() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted-foreground">Domain</label>
+                  <label
+                    htmlFor="research-domain"
+                    className="text-[11px] font-medium text-muted-foreground"
+                  >
+                    Domain
+                  </label>
                   <select
+                    id="research-domain"
                     value={domain}
                     onChange={(e) => setDomain(e.target.value as ResearchDomain | '')}
                     className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
@@ -883,10 +1003,23 @@ export default function DeepResearchPage() {
 
                         {/* Findings & Fact/Claim Distinction */}
                         <div className="rounded-2xl border border-border bg-card p-5 space-y-3">
-                          <h3 className="text-sm font-bold flex items-center gap-2">
-                            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                            <span>Findings & Evidence Classification ({report.findings.length})</span>
-                          </h3>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold flex items-center gap-2">
+                              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                              <span>Findings & Evidence Classification ({report.findings.length})</span>
+                            </h3>
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400">
+                                Verified: {(report.verifiedFacts ?? report.findings.filter((f) => f.verified && f.category === 'fact')).length}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400">
+                                Assumptions/Analysis: {(report.assumptions ?? report.findings.filter((f) => !f.verified && f.category === 'analysis')).length}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400">
+                                Unresolved: {(report.unresolvedFindings ?? report.findings.filter((f) => !f.verified && f.category !== 'analysis')).length}
+                              </span>
+                            </div>
+                          </div>
                           <div className="space-y-2.5">
                             {report.findings.map((finding) => (
                               <div
@@ -894,7 +1027,7 @@ export default function DeepResearchPage() {
                                 className="rounded-xl border border-border/70 bg-background/50 p-3.5 space-y-2"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <span
                                       className={cn(
                                         'px-2 py-0.5 rounded text-[10px] font-bold uppercase',
@@ -911,6 +1044,20 @@ export default function DeepResearchPage() {
                                           ? 'ANALYSIS'
                                           : 'UNVERIFIED CLAIM'}
                                     </span>
+                                    {finding.credibilityTier && (
+                                      <span
+                                        className={cn(
+                                          'px-1.5 py-0.5 rounded text-[10px] font-mono uppercase',
+                                          finding.credibilityTier === 'high'
+                                            ? 'bg-emerald-500/15 text-emerald-400'
+                                            : finding.credibilityTier === 'medium'
+                                              ? 'bg-sky-500/15 text-sky-400'
+                                              : 'bg-amber-500/15 text-amber-400',
+                                        )}
+                                      >
+                                        {finding.credibilityTier} tier
+                                      </span>
+                                    )}
                                     <span className="text-[10px] font-mono text-muted-foreground">
                                       Agent: {finding.agentType}
                                     </span>
@@ -926,7 +1073,7 @@ export default function DeepResearchPage() {
                                   <span>{finding.notes}</span>
                                   {finding.supportingSourceIds.length > 0 && (
                                     <span className="font-mono text-primary">
-                                      Citations: {finding.supportingSourceIds.join(', ')}
+                                      Citations ({finding.supportingSourceCount ?? finding.supportingSourceIds.length}): {finding.supportingSourceIds.join(', ')}
                                     </span>
                                   )}
                                 </div>
@@ -959,9 +1106,25 @@ export default function DeepResearchPage() {
                                       </span>
                                       <h4 className="text-xs font-bold pt-1">{src.title}</h4>
                                     </div>
-                                    <span className="text-[10px] font-mono text-emerald-400 shrink-0">
-                                      {(src.reliability * 100).toFixed(0)}% rel
-                                    </span>
+                                    <div className="flex flex-col items-end gap-1 shrink-0">
+                                      <span className="text-[10px] font-mono text-emerald-400">
+                                        {(src.reliability * 100).toFixed(0)}% rel
+                                      </span>
+                                      {src.credibilityTier && (
+                                        <span
+                                          className={cn(
+                                            'text-[9px] font-mono uppercase px-1.5 py-0.5 rounded',
+                                            src.credibilityTier === 'high'
+                                              ? 'bg-emerald-500/15 text-emerald-400'
+                                              : src.credibilityTier === 'medium'
+                                                ? 'bg-sky-500/15 text-sky-400'
+                                                : 'bg-amber-500/15 text-amber-400',
+                                          )}
+                                        >
+                                          {src.credibilityTier} tier
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
 
                                   <p className="text-[11px] text-muted-foreground line-clamp-3">
@@ -1069,6 +1232,16 @@ export default function DeepResearchPage() {
                     </span>
                   </div>
                 </div>
+                {memorySummary && (
+                  <div className="rounded-xl border border-border/70 bg-background/50 p-3 space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Memory Summary
+                    </span>
+                    <p className="text-[11px] text-foreground/90 whitespace-pre-line leading-relaxed">
+                      {memorySummary}
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Add Memory Form */}
@@ -1080,14 +1253,22 @@ export default function DeepResearchPage() {
                   <Plus className="h-4 w-4 text-primary" />
                   <span>Store New Memory</span>
                 </h3>
+                <label htmlFor="memory-content-input" className="sr-only">
+                  Memory content
+                </label>
                 <textarea
+                  id="memory-content-input"
                   rows={3}
                   value={newMemoryContent}
                   onChange={(e) => setNewMemoryContent(e.target.value)}
                   placeholder="Enter a preference, project constraint, or domain fact..."
                   className="w-full rounded-xl border border-border bg-background/70 p-2.5 text-xs"
                 />
+                <label htmlFor="memory-scope-select" className="sr-only">
+                  Memory retention scope
+                </label>
                 <select
+                  id="memory-scope-select"
                   value={newMemoryScope}
                   onChange={(e) => setNewMemoryScope(e.target.value as any)}
                   className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
@@ -1118,8 +1299,12 @@ export default function DeepResearchPage() {
               {/* Search Memories */}
               <div className="flex gap-2">
                 <div className="relative flex-1">
+                  <label htmlFor="memory-search-input" className="sr-only">
+                    Search stored memories
+                  </label>
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                   <input
+                    id="memory-search-input"
                     type="text"
                     value={memoryQuery}
                     onChange={(e) => setMemoryQuery(e.target.value)}
@@ -1153,7 +1338,7 @@ export default function DeepResearchPage() {
                       key={m.id}
                       className="rounded-xl border border-border bg-card p-4 flex items-start justify-between gap-3"
                     >
-                      <div className="space-y-1">
+                      <div className="space-y-1 flex-1 min-w-0">
                         <div className="flex items-center gap-2 text-[10px] font-mono">
                           <span className="px-1.5 py-0.5 rounded bg-primary/15 text-primary font-bold">
                             {m.type}
@@ -1165,16 +1350,63 @@ export default function DeepResearchPage() {
                             Confidence {(m.confidence * 100).toFixed(0)}%
                           </span>
                         </div>
-                        <p className="text-xs leading-relaxed">{m.content}</p>
+                        {editingMemoryId === m.id ? (
+                          <div className="space-y-2 pt-1">
+                            <label htmlFor={`edit-memory-${m.id}`} className="sr-only">
+                              Edit memory content
+                            </label>
+                            <textarea
+                              id={`edit-memory-${m.id}`}
+                              rows={3}
+                              value={editingMemoryText}
+                              onChange={(e) => setEditingMemoryText(e.target.value)}
+                              className="w-full rounded-lg border border-primary/50 bg-background p-2 text-xs focus:outline-none"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={savingMemoryEdit}
+                                onClick={() => handleSaveMemoryEdit(m.id)}
+                                className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Check className="h-3 w-3" />
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingMemoryId(null);
+                                  setEditingMemoryText('');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md bg-secondary px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                              >
+                                <X className="h-3 w-3" />
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-xs leading-relaxed">{m.content}</p>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteMemory(m.id)}
-                        aria-label="Delete memory"
-                        className="rounded-lg p-1.5 text-muted-foreground hover:bg-rose-500/15 hover:text-rose-400 transition-colors shrink-0"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditMemory(m)}
+                          aria-label="Edit memory"
+                          className="rounded-lg p-1.5 text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMemory(m.id)}
+                          aria-label="Delete memory"
+                          className="rounded-lg p-1.5 text-muted-foreground hover:bg-rose-500/15 hover:text-rose-400 transition-colors"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

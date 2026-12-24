@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import {
   User,
@@ -18,8 +19,13 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/lib/stores/auth-store';
 
 export default function RegisterPage() {
+  const router = useRouter();
+  const { register: registerUser, isAuthenticated, initialized, initialize } =
+    useAuthStore();
+
   const [fullName, setFullName] = React.useState('');
   const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
@@ -28,6 +34,17 @@ export default function RegisterPage() {
   const [showConfirmPassword, setShowConfirmPassword] = React.useState(false);
   const [agreeTerms, setAgreeTerms] = React.useState(false);
   const [isLoading, setIsLoading] = React.useState(false);
+  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    initialize();
+  }, [initialize]);
+
+  React.useEffect(() => {
+    if (initialized && isAuthenticated) {
+      router.replace('/chat');
+    }
+  }, [initialized, isAuthenticated, router]);
 
   // Dynamic password strength computation
   const getPasswordStrength = (pwd: string) => {
@@ -54,8 +71,14 @@ export default function RegisterPage() {
   const passwordsMismatch =
     confirmPassword.length > 0 && password !== confirmPassword;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMessage(null);
+
+    if (password.length < 8) {
+      setErrorMessage('Password must be at least 8 characters long.');
+      return;
+    }
 
     if (password !== confirmPassword) {
       toast.error('Passwords do not match', {
@@ -72,18 +95,24 @@ export default function RegisterPage() {
     }
 
     setIsLoading(true);
-
-    // Simulate quick feedback
-    setTimeout(() => {
+    try {
+      await registerUser(fullName.trim(), email.trim(), password);
+      toast.success('Account created successfully');
+      router.push('/chat');
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to create account';
+      setErrorMessage(msg);
+      toast.error('Registration failed', { description: msg });
+    } finally {
       setIsLoading(false);
-      toast.info('Authentication will be available after backend integration', {
-        description: 'Registration workflow verified successfully.',
-      });
-    }, 600);
+    }
   };
 
   const handleOAuthClick = (provider: string) => {
-    toast.info(`${provider} sign-up will be available after backend integration`);
+    toast.info(
+      `${provider} OAuth requires server OAuth credentials. Please register with email & password.`,
+    );
   };
 
   return (
@@ -105,6 +134,14 @@ export default function RegisterPage() {
 
       {/* Registration Form */}
       <form onSubmit={handleSubmit} className="space-y-4">
+        {errorMessage && (
+          <div
+            role="alert"
+            className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {errorMessage}
+          </div>
+        )}
         {/* Full Name */}
         <div className="space-y-1.5 text-left">
           <label

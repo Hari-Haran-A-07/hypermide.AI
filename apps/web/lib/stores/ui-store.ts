@@ -57,7 +57,7 @@ export const useUIStore = create<UIState>()(
       toggleModelSelector: () =>
         set((state) => ({ modelSelectorOpen: !state.modelSelectorOpen })),
 
-      activeConversationId: 'conv-1',
+      activeConversationId: null,
       setActiveConversationId: (id) => set({ activeConversationId: id }),
 
       isContextDrawerOpen: false,

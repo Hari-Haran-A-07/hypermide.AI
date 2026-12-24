@@ -470,7 +470,7 @@ export default function MarketingPage() {
                         </div>
                         <div>) &#123;</div>
                         <div className="pl-4 text-emerald-400/90">
-                          // Vectorized warp-level quantized eviction
+                          {'// Vectorized warp-level quantized eviction'}
                         </div>
                         <div className="pl-4 text-foreground/80">
                           <span className="text-accent">int</span> tid = blockIdx.x * blockDim.x + threadIdx.x;

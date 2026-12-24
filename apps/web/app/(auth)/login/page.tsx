@@ -2,35 +2,68 @@
 
 import * as React from 'react';
 import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { Mail, Lock, Eye, EyeOff, ArrowRight, Github } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/lib/stores/auth-store';
 
-export default function LoginPage() {
+function LoginFormContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const { login, isAuthenticated, initialized, initialize } = useAuthStore();
+
   const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
   const [showPassword, setShowPassword] = React.useState(false);
-  const [rememberMe, setRememberMe] = React.useState(false);
+  const [rememberMe, setRememberMe] = React.useState(true);
   const [isLoading, setIsLoading] = React.useState(false);
+  const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+
+  const safeRedirect = React.useMemo(() => {
+    const raw = searchParams?.get('redirect');
+    if (raw && raw.startsWith('/') && !raw.startsWith('//')) {
+      return raw;
+    }
+    return '/chat';
+  }, [searchParams]);
+
+  React.useEffect(() => {
+    initialize();
+  }, [initialize]);
+
+  React.useEffect(() => {
+    if (initialized && isAuthenticated) {
+      router.replace(safeRedirect);
+    }
+  }, [initialized, isAuthenticated, router, safeRedirect]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMessage(null);
     setIsLoading(true);
 
-    // Simulate quick feedback
-    setTimeout(() => {
+    try {
+      await login(email.trim(), password, rememberMe);
+      toast.success('Signed in to HYPERMIND AI');
+      router.push(safeRedirect);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'Invalid email or password';
+      setErrorMessage(msg);
+      toast.error('Sign-in failed', { description: msg });
+    } finally {
       setIsLoading(false);
-      toast.info('Authentication will be available after backend integration', {
-        description: 'Frontend auth workflow verified.',
-      });
-    }, 600);
+    }
   };
 
   const handleOAuthClick = (provider: string) => {
-    toast.info(`${provider} sign-in will be available after backend integration`);
+    toast.info(
+      `${provider} OAuth requires server OAuth configuration in backend credentials. Use email & password sign-in.`,
+    );
   };
 
   return (
@@ -52,6 +85,14 @@ export default function LoginPage() {
 
       {/* Login Form */}
       <form onSubmit={handleSubmit} className="space-y-4">
+        {errorMessage && (
+          <div
+            role="alert"
+            className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {errorMessage}
+          </div>
+        )}
         {/* Email Field */}
         <div className="space-y-1.5 text-left">
           <label
@@ -218,5 +259,19 @@ export default function LoginPage() {
         </Link>
       </div>
     </motion.div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <React.Suspense
+      fallback={
+        <div className="w-full rounded-2xl border border-border/80 bg-card/85 p-8 text-center text-xs text-muted-foreground">
+          Loading sign-in form...
+        </div>
+      }
+    >
+      <LoginFormContent />
+    </React.Suspense>
   );
 }

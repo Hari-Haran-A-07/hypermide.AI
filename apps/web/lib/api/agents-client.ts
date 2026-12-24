@@ -2,30 +2,7 @@
 // HYPERMIND AI — Agents API Client
 // ───────────────────────────────────────────────────────────
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
-
-function getHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (typeof window !== 'undefined') {
-    const token = localStorage.getItem('hypermind_access_token');
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-  }
-  return headers;
-}
-
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}/api/v1${path}`, {
-    headers: getHeaders(),
-    ...options,
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.message ?? `API error ${res.status}`);
-  }
-  return res.json();
-}
+import { apiFetch } from './api-client';
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -47,6 +24,7 @@ export interface AgentStatsDTO {
   failed: number;
   idle: number;
   cancelled: number;
+  awaitingApproval?: number;
   registeredAgents: number;
 }
 
@@ -85,12 +63,12 @@ export interface OrchestrationEventDTO {
 
 // ── API Functions ───────────────────────────────────────────
 
-export async function fetchAgentTypes(): Promise<AgentDescriptorDTO[]> {
-  return apiFetch<AgentDescriptorDTO[]>('/agents');
+export async function fetchAgentTypes(signal?: AbortSignal): Promise<AgentDescriptorDTO[]> {
+  return apiFetch<AgentDescriptorDTO[]>('/agents', { signal });
 }
 
-export async function fetchAgentStats(): Promise<AgentStatsDTO> {
-  return apiFetch<AgentStatsDTO>('/agents/stats');
+export async function fetchAgentStats(signal?: AbortSignal): Promise<AgentStatsDTO> {
+  return apiFetch<AgentStatsDTO>('/agents/stats', { signal });
 }
 
 export async function fetchAgentTasks(params?: {
@@ -98,14 +76,14 @@ export async function fetchAgentTasks(params?: {
   agentType?: string;
   page?: number;
   limit?: number;
-}): Promise<TaskListResponse> {
+}, signal?: AbortSignal): Promise<TaskListResponse> {
   const search = new URLSearchParams();
   if (params?.status) search.set('status', params.status);
   if (params?.agentType) search.set('agentType', params.agentType);
   if (params?.page) search.set('page', String(params.page));
   if (params?.limit) search.set('limit', String(params.limit));
   const qs = search.toString();
-  return apiFetch<TaskListResponse>(`/agents/tasks${qs ? `?${qs}` : ''}`);
+  return apiFetch<TaskListResponse>(`/agents/tasks${qs ? `?${qs}` : ''}`, { signal });
 }
 
 export async function fetchTaskDetail(taskId: string): Promise<AgentTaskDTO & { executionLogs: unknown[] }> {
@@ -132,6 +110,6 @@ export async function cancelTask(taskId: string): Promise<{ message: string }> {
   return apiFetch(`/agents/tasks/${taskId}/cancel`, { method: 'POST' });
 }
 
-export async function fetchActivityFeed(limit = 50): Promise<OrchestrationEventDTO[]> {
-  return apiFetch<OrchestrationEventDTO[]>(`/agents/activity?limit=${limit}`);
+export async function fetchActivityFeed(limit = 50, signal?: AbortSignal): Promise<OrchestrationEventDTO[]> {
+  return apiFetch<OrchestrationEventDTO[]>(`/agents/activity?limit=${limit}`, { signal });
 }
