@@ -41,3 +41,6 @@ prisma/*.db
 
 # Docker
 docker-compose.override.yml
+
+# Local fallback document storage
+.hypermind-storage/

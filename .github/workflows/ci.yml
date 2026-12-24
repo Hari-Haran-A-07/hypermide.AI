@@ -74,14 +74,27 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Secret hygiene scan
+        run: |
+          if grep -rnE "sk-[a-zA-Z0-9_-]{24,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}" apps packages prisma .env.example | grep -v "your_" | grep -v "test" ; then
+            echo "Potential unredacted secret pattern detected"
+            exit 1
+          fi
+
+      - name: Validate Prisma schema
+        run: npx prisma validate --schema=prisma/schema.prisma
+
       - name: Generate Prisma client
         run: pnpm prisma:generate
 
       - name: Run database migrations
-        run: cd apps/api && pnpm prisma migrate deploy
+        run: pnpm prisma migrate deploy --schema=prisma/schema.prisma
 
-      - name: Run tests
-        run: pnpm test -- --coverage
+      - name: Run package tests (providers, web, API)
+        run: |
+          pnpm --filter @hypermind/ai-providers test
+          pnpm --filter @hypermind/web test
+          pnpm --filter @hypermind/api test
 
       - name: Build all apps
         run: pnpm build

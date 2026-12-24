@@ -9,17 +9,41 @@ generator client {
 datasource db {
   provider   = "postgresql"
   url        = env("DATABASE_URL")
-  extensions = [pgvector(map: "vector"), pg_trgm, uuid_ossp]
+  extensions = [pgvector(map: "vector"), pg_trgm, uuid_ossp(map: "uuid-ossp")]
 }
 
 // ─── ENUMS ───────────────────────────────────────────────────────────────────
 
 enum SubscriptionTier {
   FREE
+  PREMIUM
   PRO
   BYOK
   TEAM
   ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  TRIALING
+  EXPIRED
+  CANCELLED
+  PAST_DUE
+}
+
+enum AiVoiceGender {
+  MASCULINE
+  FEMININE
+}
+
+enum AgeAssuranceState {
+  NOT_REQUIRED
+  NOT_VERIFIED
+  PENDING
+  VERIFIED
+  FAILED
+  EXPIRED
+  RESTRICTED
 }
 
 enum MessageRole {
@@ -87,6 +111,9 @@ model User {
   projects           Project[]
   agentTasks         AgentTask[]
   folders            ConversationFolder[]
+  preferences        UserPreference?
+  ageAssurance       AgeAssuranceRecord?
+  promoRedemptions   PromoRedemption[]
 
   @@index([email])
   @@map("users")
@@ -95,16 +122,26 @@ model User {
 // ─── SUBSCRIPTION ─────────────────────────────────────────────────────────────
 
 model Subscription {
-  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId           String           @unique @db.Uuid
-  tier             SubscriptionTier @default(FREE)
-  stripeCustomerId String?
-  stripePriceId    String?
-  currentPeriodEnd DateTime?
-  cancelAtPeriodEnd Boolean         @default(false)
-  monthlyTokenBudget BigInt         @default(100000)
-  createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
+  id                     String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                 String             @unique @db.Uuid
+  tier                   SubscriptionTier   @default(FREE)
+  status                 SubscriptionStatus @default(ACTIVE)
+  billingProvider        String             @default("internal")
+  externalSubscriptionId String?
+  stripeCustomerId       String?
+  stripePriceId          String?
+  trialCampaignId        String?
+  trialStartedAt         DateTime?
+  trialExpiresAt         DateTime?
+  currentPeriodEnd       DateTime?
+  cancelledAt            DateTime?
+  cancelAtPeriodEnd      Boolean            @default(false)
+  autoRenew              Boolean            @default(false)
+  postTrialTier          SubscriptionTier   @default(FREE)
+  monthlyTokenBudget     BigInt             @default(100000)
+  metadata               Json?
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -345,4 +382,103 @@ model Project {
 
   @@index([userId])
   @@map("projects")
+}
+
+// ─── DAY 11: USER PREFERENCES & AI IDENTITY ──────────────────────────────────
+
+model UserPreference {
+  id                    String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                String        @unique @db.Uuid
+  preferredLanguage     String        @default("en")
+  responseLanguage      String        @default("auto")
+  voiceGender           AiVoiceGender @default(MASCULINE)
+  assistantNickname     String?
+  nicknameChangesUsed   Int           @default(0)
+  nicknameChangesLimit  Int           @default(2)
+  nicknameHistory       Json?
+  interactionMode       String        @default("text")
+  speechSpeed           Float         @default(1.0)
+  voiceId               String?
+  countryCode           String?
+  timezone              String        @default("UTC")
+  highContrast          Boolean       @default(false)
+  reducedMotion         Boolean       @default(false)
+  notificationsEnabled  Boolean       @default(true)
+  audioRetentionAllowed Boolean       @default(false)
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
+}
+
+// ─── DAY 11: PRIVACY-PRESERVING AGE ASSURANCE ─────────────────────────────────
+
+model AgeAssuranceRecord {
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId             String            @unique @db.Uuid
+  countryCode        String            @default("GLOBAL")
+  minimumAgeRequired Int               @default(18)
+  state              AgeAssuranceState @default(NOT_REQUIRED)
+  method             String?
+  providerName       String?
+  assuranceTokenHash String?
+  consentRecordedAt  DateTime?
+  verifiedAt         DateTime?
+  expiresAt          DateTime?
+  retentionExpiresAt DateTime?
+  failureReason      String?
+  metadata           Json?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("age_assurance_records")
+}
+
+// ─── DAY 11: PROMOTIONAL ACCESS CAMPAIGNS ─────────────────────────────────────
+
+model PromoCampaign {
+  id                    String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                  String           @unique
+  name                  String
+  description           String?          @db.Text
+  grantTier             SubscriptionTier @default(PRO)
+  durationMonths        Int              @default(6)
+  startsAt              DateTime         @default(now())
+  endsAt                DateTime?
+  eligibleCountries     Json?
+  maxAccountAgeDays     Int?
+  requiresEmailVerified Boolean          @default(false)
+  inclusiveAllUsers     Boolean          @default(true)
+  isActive              Boolean          @default(true)
+  monthlyTokenQuota     BigInt           @default(1000000)
+  metadata              Json?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  redemptions PromoRedemption[]
+
+  @@map("promo_campaigns")
+}
+
+model PromoRedemption {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @db.Uuid
+  campaignId  String    @db.Uuid
+  status      String    @default("ACTIVE")
+  activatedAt DateTime  @default(now())
+  expiresAt   DateTime
+  revertedAt  DateTime?
+  metadata    Json?
+  createdAt   DateTime  @default(now())
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaign PromoCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, campaignId])
+  @@index([userId])
+  @@map("promo_redemptions")
 }

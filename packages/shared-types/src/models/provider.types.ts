@@ -19,6 +19,8 @@ export type ModelCapability =
   | 'fast'
   | 'multimodal'
   | 'tools'
+  | 'documents'
+  | 'audio'
   | 'general';
 
 /**

@@ -194,7 +194,8 @@ export class ModelRouter {
    */
   async routeRequest(
     request: ChatCompletionRequest,
-    userSelectedModel?: string
+    userSelectedModel?: string,
+    options?: { disableFallback?: boolean; preferredProvider?: ProviderId }
   ): Promise<StreamResult> {
     const isUserExplicit = Boolean(userSelectedModel && userSelectedModel.trim());
     let primaryModel: string;
@@ -212,7 +213,11 @@ export class ModelRouter {
     }
 
     // Build deterministic candidate chain
-    const candidateChain = this.buildCandidateChain(primaryModel);
+    const candidateChain = this.buildCandidateChain(
+      primaryModel,
+      !options?.disableFallback,
+      options?.preferredProvider
+    );
     const modelsTried: string[] = [];
     let lastError: Error | null = null;
 
@@ -296,7 +301,8 @@ export class ModelRouter {
    */
   async routeRequestSync(
     request: ChatCompletionRequest,
-    userSelectedModel?: string
+    userSelectedModel?: string,
+    options?: { disableFallback?: boolean; preferredProvider?: ProviderId }
   ): Promise<{ response: ChatCompletionResponse; routing: RoutingDecision }> {
     const isUserExplicit = Boolean(userSelectedModel && userSelectedModel.trim());
     let primaryModel: string;
@@ -312,7 +318,11 @@ export class ModelRouter {
       primaryModel = AUTO_ROUTING_MODELS[recommendedType] || this.defaultModel;
     }
 
-    const candidateChain = this.buildCandidateChain(primaryModel);
+    const candidateChain = this.buildCandidateChain(
+      primaryModel,
+      !options?.disableFallback,
+      options?.preferredProvider
+    );
     const modelsTried: string[] = [];
     let lastError: Error | null = null;
 
@@ -494,14 +504,28 @@ export class ModelRouter {
   // Internal Helpers
   // ---------------------------------------------------------------------------
 
-  private buildCandidateChain(primaryModel: string): string[] {
+  private buildCandidateChain(
+    primaryModel: string,
+    enableFallback = true,
+    preferredProvider?: ProviderId
+  ): string[] {
     const chain: string[] = [primaryModel];
+    if (!enableFallback) {
+      return chain;
+    }
     const fallbacks = DEFAULT_FALLBACK_MAP[primaryModel] || [];
 
     for (const fb of fallbacks) {
       if (!chain.includes(fb)) {
         chain.push(fb);
       }
+    }
+
+    if (preferredProvider) {
+      return [
+        ...chain.filter((m) => this.resolveProviderForModel(m) === preferredProvider),
+        ...chain.filter((m) => this.resolveProviderForModel(m) !== preferredProvider),
+      ];
     }
 
     return chain;
