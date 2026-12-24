@@ -15,6 +15,7 @@ export class RateLimiterService {
 
   private readonly LIMITS = {
     FREE: { rpm: 10, dailyMessages: 50, maxTokensPerMessage: 4096 },
+    PREMIUM: { rpm: 30, dailyMessages: 500, maxTokensPerMessage: 16384 },
     PRO: { rpm: 60, dailyMessages: 1500, maxTokensPerMessage: 32768 },
     BYOK: { rpm: 120, dailyMessages: 5000, maxTokensPerMessage: 128000 },
     TEAM: { rpm: 300, dailyMessages: 10000, maxTokensPerMessage: 128000 },

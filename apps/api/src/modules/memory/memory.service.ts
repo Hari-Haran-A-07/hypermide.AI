@@ -14,6 +14,7 @@ import { SecurityService } from '../../shared/security/security.service';
 import { InjectRedis } from '@nestjs-modules/ioredis';
 import Redis from 'ioredis';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import OpenAI from 'openai';
 import { ConfigService } from '@nestjs/config';
 import {
   MemoryType,
@@ -36,7 +37,9 @@ export interface MemorySearchResult {
 @Injectable()
 export class MemoryService {
   private readonly logger = new Logger(MemoryService.name);
+  private readonly VECTOR_DIM = 1536;
   private google: GoogleGenerativeAI | null = null;
+  private openai: OpenAI | null = null;
   private readonly CACHE_TTL = 3600;
   private readonly security: SecurityService;
 
@@ -47,10 +50,52 @@ export class MemoryService {
     @Optional() securityService?: SecurityService,
   ) {
     const googleKey = this.config.get<string>('GOOGLE_AI_API_KEY');
-    if (googleKey && !googleKey.startsWith('AIza...')) {
+    if (googleKey && !googleKey.startsWith('AIza...') && googleKey.trim().length > 8) {
       this.google = new GoogleGenerativeAI(googleKey);
     }
+    const openaiKey = this.config.get<string>('OPENAI_API_KEY');
+    if (openaiKey && !openaiKey.startsWith('sk-...') && openaiKey.trim().length > 8) {
+      this.openai = new OpenAI({ apiKey: openaiKey });
+    }
     this.security = securityService ?? new SecurityService(redis);
+  }
+
+  hasEmbeddingProvider(): boolean {
+    return this.openai !== null || this.google !== null;
+  }
+
+  getActiveEmbeddingSpace(): {
+    embeddingModel: string;
+    embeddingProvider: string;
+    embeddingDimension: number;
+    embeddingVersion: string;
+    isTestVector: boolean;
+  } {
+    if (this.openai) {
+      return {
+        embeddingModel: 'text-embedding-3-small',
+        embeddingProvider: 'openai',
+        embeddingDimension: this.VECTOR_DIM,
+        embeddingVersion: 'v1',
+        isTestVector: false,
+      };
+    }
+    if (this.google) {
+      return {
+        embeddingModel: 'text-embedding-004',
+        embeddingProvider: 'google',
+        embeddingDimension: this.VECTOR_DIM,
+        embeddingVersion: 'v1',
+        isTestVector: false,
+      };
+    }
+    return {
+      embeddingModel: 'lexical-only',
+      embeddingProvider: 'local',
+      embeddingDimension: 0,
+      embeddingVersion: 'v1',
+      isTestVector: false,
+    };
   }
 
   private cacheKey(userId: string, memoryId: string): string {
@@ -128,14 +173,15 @@ export class MemoryService {
           updatedAt: new Date(),
         },
       });
-      await this.redis.del(this.cacheKey(userId, existing));
+      await this.safeRedisDel(this.cacheKey(userId, existing));
       return existing;
     }
 
-    // Generate embedding for semantic search when key is configured
+    // Generate embedding for semantic search when an embedding provider key is configured
+    const embeddingSpace = this.getActiveEmbeddingSpace();
     let embedding: number[] | undefined;
     try {
-      if (this.google) {
+      if (this.hasEmbeddingProvider()) {
         embedding = await this.generateEmbedding(content);
       }
     } catch {
@@ -153,6 +199,11 @@ export class MemoryService {
       tags: opts?.tags ?? [],
       consentGiven: opts?.consentGiven ?? !needsConsent,
       sensitiveCategories: sensitiveScan.categories,
+      embeddingModel: embedding ? embeddingSpace.embeddingModel : 'lexical-only',
+      embeddingProvider: embedding ? embeddingSpace.embeddingProvider : 'local',
+      embeddingDimension: embedding ? embedding.length : 0,
+      embeddingVersion: embeddingSpace.embeddingVersion,
+      isTestVector: false,
     };
 
     const record = await this.prisma.memoryRecord.create({
@@ -174,7 +225,7 @@ export class MemoryService {
         await this.prisma.$executeRaw`
           UPDATE memory_records
           SET embedding = ${vectorLiteral}::vector
-          WHERE id = ${record.id}::uuid AND user_id = ${userId}::uuid
+          WHERE id = ${record.id}::uuid AND "userId" = ${userId}::uuid
         `;
       } catch {
         this.logger.warn(`Failed to write vector embedding for memory ${record.id}`);
@@ -201,7 +252,7 @@ export class MemoryService {
       ? Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000))
       : this.CACHE_TTL;
     if (ttlSeconds > 0) {
-      await this.redis.setex(
+      await this.safeRedisSetEx(
         this.cacheKey(userId, record.id),
         Math.min(this.CACHE_TTL, ttlSeconds),
         JSON.stringify(entry),
@@ -220,15 +271,19 @@ export class MemoryService {
     if (!userId || !memoryId) return null;
 
     // User-scoped Redis cache lookup (strict isolation + expiry check)
-    const cached = await this.redis.get(this.cacheKey(userId, memoryId));
+    const cached = await this.safeRedisGet(this.cacheKey(userId, memoryId));
     if (cached) {
-      const data = JSON.parse(cached) as MemoryEntry;
-      if (data.userId === userId) {
-        if (data.expiresAt && new Date(data.expiresAt) <= new Date()) {
-          await this.redis.del(this.cacheKey(userId, memoryId));
-          return null;
+      try {
+        const data = JSON.parse(cached) as MemoryEntry;
+        if (data.userId === userId) {
+          if (data.expiresAt && new Date(data.expiresAt) <= new Date()) {
+            await this.safeRedisDel(this.cacheKey(userId, memoryId));
+            return null;
+          }
+          return data;
         }
-        return data;
+      } catch {
+        await this.safeRedisDel(this.cacheKey(userId, memoryId));
       }
     }
 
@@ -259,7 +314,7 @@ export class MemoryService {
       consentGiven: meta.consentGiven,
     };
 
-    await this.redis.setex(this.cacheKey(userId, memoryId), this.CACHE_TTL, JSON.stringify(entry));
+    await this.safeRedisSetEx(this.cacheKey(userId, memoryId), this.CACHE_TTL, JSON.stringify(entry));
     return entry;
   }
 
@@ -286,6 +341,7 @@ export class MemoryService {
       updatedAt: new Date(),
     };
 
+    let updatedContentForEmbedding: string | undefined;
     if (data.content !== undefined) {
       const sanitized = this.security.sanitizeInput(data.content, 8000);
       const injection = this.security.detectPromptInjection(sanitized);
@@ -300,6 +356,7 @@ export class MemoryService {
         throw new BadRequestException('Explicit consent required for sensitive content');
       }
       updateData.content = sanitized;
+      updatedContentForEmbedding = sanitized;
     }
 
     if (data.type !== undefined) updateData.type = String(data.type);
@@ -324,7 +381,24 @@ export class MemoryService {
       where: { id: memoryId, userId, deletedAt: null },
       data: updateData,
     });
-    await this.redis.del(this.cacheKey(userId, memoryId));
+
+    if (updatedContentForEmbedding !== undefined && this.hasEmbeddingProvider()) {
+      try {
+        const embedding = await this.generateEmbedding(updatedContentForEmbedding);
+        if (embedding.length > 0) {
+          const vectorLiteral = `[${embedding.map((n) => Number(n)).join(',')}]`;
+          await this.prisma.$executeRaw`
+            UPDATE memory_records
+            SET embedding = ${vectorLiteral}::vector
+            WHERE id = ${memoryId}::uuid AND "userId" = ${userId}::uuid
+          `;
+        }
+      } catch {
+        this.logger.warn(`Failed to regenerate vector embedding for updated memory ${memoryId}`);
+      }
+    }
+
+    await this.safeRedisDel(this.cacheKey(userId, memoryId));
     await this.security.logAuditEvent(userId, 'MEMORY_UPDATE', memoryId, 'SUCCESS');
   }
 
@@ -336,7 +410,7 @@ export class MemoryService {
     if (result.count === 0) {
       throw new NotFoundException('Memory not found');
     }
-    await this.redis.del(this.cacheKey(userId, memoryId));
+    await this.safeRedisDel(this.cacheKey(userId, memoryId));
     await this.security.logAuditEvent(userId, 'MEMORY_DELETE', memoryId, 'SUCCESS');
     this.logger.log(`Memory deleted: ${memoryId} user=${userId.slice(0, 8)}`);
   }
@@ -350,7 +424,7 @@ export class MemoryService {
     // Clear ONLY this user's cached memories (never flush other users' keys)
     const keys = await this.scanUserKeys(userId);
     if (keys.length > 0) {
-      await this.redis.del(...keys);
+      await this.safeRedisDel(...keys);
     }
 
     await this.security.logAuditEvent(userId, 'MEMORY_DELETE_ALL', 'memory_records', 'SUCCESS', {
@@ -370,8 +444,9 @@ export class MemoryService {
   ): Promise<MemorySearchResult[]> {
     const cleanQuery = this.security.sanitizeInput(query, 1000);
 
+    const activeEmbeddingSpace = this.getActiveEmbeddingSpace();
     let queryEmbedding: number[] | null = null;
-    if (this.google) {
+    if (this.hasEmbeddingProvider()) {
       try {
         queryEmbedding = await this.generateEmbedding(cleanQuery);
       } catch {
@@ -384,13 +459,14 @@ export class MemoryService {
         const vectorLiteral = `[${queryEmbedding.map((n) => Number(n)).join(',')}]`;
         const results = await this.prisma.$queryRaw<any[]>`
           SELECT
-            id, content, type, confidence, metadata,
+            id, content, type, confidence, metadata, "updatedAt",
             1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
           FROM memory_records
-          WHERE user_id = ${userId}::uuid
-            AND deleted_at IS NULL
+          WHERE "userId" = ${userId}::uuid
+            AND "deletedAt" IS NULL
             AND embedding IS NOT NULL
-            AND (expires_at IS NULL OR expires_at > NOW())
+            AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
+            AND (metadata->>'embeddingModel' IS NULL OR metadata->>'embeddingModel' = ${activeEmbeddingSpace.embeddingModel})
           ORDER BY embedding <=> ${vectorLiteral}::vector
           LIMIT ${limit}
         `;
@@ -398,7 +474,13 @@ export class MemoryService {
         if (results.length > 0) {
           return results.map((r) => {
             const similarity = parseFloat(r.similarity ?? '0.5');
-            const relevanceScore = this.computeRelevanceScore(similarity, r.confidence, r.content, cleanQuery);
+            const relevanceScore = this.computeRelevanceScore(
+              similarity,
+              r.confidence,
+              r.content,
+              cleanQuery,
+              r.updated_at ?? r.updatedAt,
+            );
             return {
               id: r.id,
               content: r.content,
@@ -418,6 +500,38 @@ export class MemoryService {
     return this.textSearchMemories(userId, cleanQuery, limit);
   }
 
+  async searchCompatibleVectors(
+    userId: string,
+    queryVector: number[],
+    embeddingModel: string,
+    limit = 5,
+  ): Promise<MemorySearchResult[]> {
+    const normalized = this.normalizeVectorDimension(queryVector, this.VECTOR_DIM);
+    const vectorLiteral = `[${normalized.map((n) => Number(n)).join(',')}]`;
+    const rows = await this.prisma.$queryRaw<any[]>`
+      SELECT
+        id, content, type, confidence, metadata, "updatedAt",
+        1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
+      FROM memory_records
+      WHERE "userId" = ${userId}::uuid
+        AND "deletedAt" IS NULL
+        AND embedding IS NOT NULL
+        AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
+        AND (metadata->>'embeddingModel') = ${embeddingModel}
+      ORDER BY embedding <=> ${vectorLiteral}::vector
+      LIMIT ${limit}
+    `;
+
+    return rows.map((r) => ({
+      id: r.id,
+      content: r.content,
+      type: r.type,
+      scope: r.metadata?.scope,
+      confidence: r.confidence,
+      similarity: parseFloat(r.similarity ?? '0'),
+    }));
+  }
+
   async advancedSearch(query: MemorySearchQuery): Promise<MemorySearchResult[]> {
     const { userId, limit = 10, minConfidence = 0.5 } = query;
     const cleanQuery = this.security.sanitizeInput(query.query, 1000);
@@ -426,8 +540,9 @@ export class MemoryService {
     const allowedTypes = Object.values(MemoryType);
     const validTypes = query.types?.filter((t) => allowedTypes.includes(t));
 
-    if (this.google) {
+    if (this.hasEmbeddingProvider()) {
       try {
+        const activeEmbeddingSpace = this.getActiveEmbeddingSpace();
         const queryEmbedding = await this.generateEmbedding(cleanQuery);
         const vectorLiteral = `[${queryEmbedding.map((n) => Number(n)).join(',')}]`;
         const typeClause =
@@ -437,14 +552,15 @@ export class MemoryService {
 
         const results = await this.prisma.$queryRaw<any[]>`
           SELECT
-            id, content, type, confidence, metadata,
+            id, content, type, confidence, metadata, "updatedAt",
             1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
           FROM memory_records
-          WHERE user_id = ${userId}::uuid
-            AND deleted_at IS NULL
+          WHERE "userId" = ${userId}::uuid
+            AND "deletedAt" IS NULL
             AND embedding IS NOT NULL
             AND confidence >= ${minConfidence}
-            AND (expires_at IS NULL OR expires_at > NOW())
+            AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
+            AND (metadata->>'embeddingModel' IS NULL OR metadata->>'embeddingModel' = ${activeEmbeddingSpace.embeddingModel})
             ${typeClause}
           ORDER BY embedding <=> ${vectorLiteral}::vector
           LIMIT ${limit * 2}
@@ -464,7 +580,13 @@ export class MemoryService {
               scope: r.metadata?.scope,
               confidence: r.confidence,
               similarity,
-              relevanceScore: this.computeRelevanceScore(similarity, r.confidence, r.content, cleanQuery),
+              relevanceScore: this.computeRelevanceScore(
+                similarity,
+                r.confidence,
+                r.content,
+                cleanQuery,
+                r.updated_at ?? r.updatedAt,
+              ),
             };
           });
         }
@@ -541,7 +663,13 @@ export class MemoryService {
           scope: (r.metadata as Record<string, any>)?.scope,
           confidence: r.confidence,
           similarity,
-          relevanceScore: this.computeRelevanceScore(similarity, r.confidence, r.content, query),
+          relevanceScore: this.computeRelevanceScore(
+            similarity,
+            r.confidence,
+            r.content,
+            query,
+            r.updatedAt,
+          ),
         };
       })
       .sort((a, b) => (b.relevanceScore ?? b.similarity) - (a.relevanceScore ?? a.similarity));
@@ -552,6 +680,7 @@ export class MemoryService {
     confidence: number,
     content: string,
     query: string,
+    updatedAt?: Date | string | null,
   ): number {
     const queryWords = query.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
     const contentLower = content.toLowerCase();
@@ -559,7 +688,15 @@ export class MemoryService {
       queryWords.length > 0
         ? (queryWords.filter((w) => contentLower.includes(w)).length / queryWords.length) * 0.15
         : 0;
-    const raw = similarity * 0.7 + confidence * 0.15 + lexicalBonus;
+    let recencyBonus = 0.1;
+    if (updatedAt) {
+      const updatedMs = new Date(updatedAt).getTime();
+      if (!Number.isNaN(updatedMs)) {
+        const ageDays = Math.max(0, (Date.now() - updatedMs) / (1000 * 60 * 60 * 24));
+        recencyBonus = Math.exp(-ageDays / 30) * 0.1;
+      }
+    }
+    const raw = similarity * 0.62 + confidence * 0.13 + lexicalBonus + recencyBonus;
     return Number(Math.min(1, Math.max(0, raw)).toFixed(3));
   }
 
@@ -807,27 +944,84 @@ export class MemoryService {
     }
   }
 
+  private async safeRedisGet(key: string): Promise<string | null> {
+    try {
+      return await this.redis.get(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private async safeRedisSetEx(key: string, ttlSeconds: number, value: string): Promise<void> {
+    try {
+      await this.redis.setex(key, ttlSeconds, value);
+    } catch {
+      // Redis caching is best-effort; DB remains authoritative
+    }
+  }
+
+  private async safeRedisDel(...keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    try {
+      await this.redis.del(...keys);
+    } catch {
+      // Ignore cache invalidation failure when Redis is offline
+    }
+  }
+
   private async scanUserKeys(userId: string): Promise<string[]> {
     const pattern = `memory:${userId}:*`;
-    if (typeof (this.redis as any).scan === 'function') {
-      const matched: string[] = [];
-      let cursor = '0';
-      do {
-        const [nextCursor, keys] = await (this.redis as any).scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-        cursor = nextCursor;
-        matched.push(...keys);
-      } while (cursor !== '0');
-      return matched;
+    try {
+      if (typeof (this.redis as any).scan === 'function') {
+        const matched: string[] = [];
+        let cursor = '0';
+        do {
+          const [nextCursor, keys] = await (this.redis as any).scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+          cursor = nextCursor;
+          matched.push(...keys);
+        } while (cursor !== '0');
+        return matched;
+      }
+      return await this.redis.keys(pattern);
+    } catch {
+      return [];
     }
-    return this.redis.keys(pattern);
+  }
+
+  normalizeVectorDimension(values: number[], targetDim = this.VECTOR_DIM): number[] {
+    const clean = values.map((v) => (Number.isFinite(v) ? v : 0));
+    if (clean.length === targetDim) return clean;
+    if (clean.length < targetDim) {
+      return [...clean, ...new Array<number>(targetDim - clean.length).fill(0)];
+    }
+    const sliced = clean.slice(0, targetDim);
+    const norm = Math.sqrt(sliced.reduce((sum, v) => sum + v * v, 0));
+    return norm > 0 ? sliced.map((v) => v / norm) : sliced;
   }
 
   private async generateEmbedding(text: string): Promise<number[]> {
-    if (!this.google) {
-      throw new Error('Google AI API key not configured for embeddings');
+    if (this.openai) {
+      try {
+        const res = await this.openai.embeddings.create({
+          model: 'text-embedding-3-small',
+          input: text,
+        });
+        const vec = res.data[0]?.embedding;
+        if (Array.isArray(vec) && vec.length > 0) {
+          return this.normalizeVectorDimension(vec);
+        }
+      } catch (err) {
+        if (!this.google) throw err;
+        this.logger.warn('OpenAI embedding failed; falling back to Google embedding');
+      }
     }
-    const model = this.google.getGenerativeModel({ model: 'text-embedding-004' });
-    const result = await model.embedContent(text);
-    return result.embedding.values;
+
+    if (this.google) {
+      const model = this.google.getGenerativeModel({ model: 'text-embedding-004' });
+      const result = await model.embedContent(text);
+      return this.normalizeVectorDimension(result.embedding.values);
+    }
+
+    throw new Error('No embedding provider key (OPENAI_API_KEY or GOOGLE_AI_API_KEY) configured');
   }
 }

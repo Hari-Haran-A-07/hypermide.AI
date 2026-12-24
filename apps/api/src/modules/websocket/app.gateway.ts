@@ -1,11 +1,17 @@
 import {
-  WebSocketGateway, WebSocketServer, SubscribeMessage,
-  OnGatewayConnection, OnGatewayDisconnect, MessageBody, ConnectedSocket,
+  WebSocketGateway,
+  WebSocketServer,
+  SubscribeMessage,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
+  MessageBody,
+  ConnectedSocket,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { PrismaService } from '../../shared/prisma/prisma.service';
 
 @WebSocketGateway({
   cors: { origin: process.env.FRONTEND_URL ?? 'http://localhost:3000', credentials: true },
@@ -16,14 +22,24 @@ export class AppGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(AppGateway.name);
   private userSocketMap = new Map<string, Set<string>>();
 
-  constructor(private jwt: JwtService, private config: ConfigService) {}
+  constructor(
+    private jwt: JwtService,
+    private config: ConfigService,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {}
 
   async handleConnection(client: Socket) {
     try {
-      const token = client.handshake.auth.token ?? client.handshake.headers.authorization?.split(' ')[1];
-      if (!token) { client.disconnect(); return; }
+      const token =
+        client.handshake.auth.token ?? client.handshake.headers.authorization?.split(' ')[1];
+      if (!token) {
+        client.disconnect();
+        return;
+      }
 
-      const payload = this.jwt.verify(token, { secret: this.config.get('JWT_ACCESS_SECRET') });
+      const payload = this.jwt.verify(token, {
+        secret: this.config.get('JWT_ACCESS_SECRET'),
+      });
       const userId = payload.sub;
       client.data.userId = userId;
 
@@ -48,23 +64,42 @@ export class AppGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   @SubscribeMessage('agent:subscribe')
-  handleAgentSubscribe(@MessageBody() data: { taskId: string }, @ConnectedSocket() client: Socket) {
-    client.join(`task:${data.taskId}`);
-    return { event: 'agent:subscribed', data: { taskId: data.taskId } };
+  async handleAgentSubscribe(
+    @MessageBody() data: { taskId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const userId: string | undefined = client.data?.userId;
+    const taskId = data?.taskId;
+    if (!userId || !taskId || typeof taskId !== 'string') {
+      return { event: 'agent:error', data: { message: 'Invalid subscription request' } };
+    }
+
+    if (this.prisma) {
+      const task = await this.prisma.agentTask.findFirst({
+        where: { id: taskId, userId },
+        select: { id: true },
+      });
+      if (!task) {
+        return { event: 'agent:error', data: { message: 'Task not found or access denied' } };
+      }
+    }
+
+    client.join(`task:${taskId}`);
+    return { event: 'agent:subscribed', data: { taskId } };
   }
 
   @SubscribeMessage('ping')
-  handlePing(@ConnectedSocket() client: Socket) {
+  handlePing(@ConnectedSocket() _client: Socket) {
     return { event: 'pong', data: { timestamp: Date.now() } };
   }
 
-  // Emit agent progress to connected user
+  // Emit agent progress to connected user (user-scoped only)
   emitAgentUpdate(userId: string, taskId: string, update: Record<string, unknown>) {
     this.server.to(`user:${userId}`).emit('agent:update', { taskId, ...update });
   }
 
   emitAgentStep(userId: string, taskId: string, step: Record<string, unknown>) {
-    this.server.to(`user:${userId}`).to(`task:${taskId}`).emit('agent:step', { taskId, ...step });
+    this.server.to(`user:${userId}`).emit('agent:step', { taskId, ...step });
   }
 
   emitApprovalRequired(userId: string, approval: Record<string, unknown>) {

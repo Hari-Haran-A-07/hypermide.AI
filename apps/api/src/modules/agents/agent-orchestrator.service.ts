@@ -1,7 +1,8 @@
 // ───────────────────────────────────────────────────────────
 // HYPERMIND AI — Central Agent Orchestrator (Day 5 + Day 6)
 // ───────────────────────────────────────────────────────────
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { InjectRedis } from '@nestjs-modules/ioredis';
 import Redis from 'ioredis';
@@ -9,6 +10,9 @@ import { AgentStatus } from '@prisma/client';
 import { CreateAgentTaskDto } from './dto/create-agent-task.dto';
 import { AgentRegistry } from './sub-agents/agent-registry';
 import { AppGateway } from '../websocket/app.gateway';
+import { SecurityService } from '../../shared/security/security.service';
+import { ContentSafetyService } from '../safety/content-safety.service';
+import { SubscriptionsService } from '../subscriptions/subscriptions.service';
 import {
   AgentType,
   TaskStatus,
@@ -42,12 +46,17 @@ export class AgentOrchestrator {
   private readonly cancelledTasks = new Set<string>();
   private readonly DEFAULT_TIMEOUT_MS = 45000;
   private readonly DEFAULT_RETRIES = 1;
+  private readonly MAX_ACTIVE_TASKS_PER_USER = 12;
+  private readonly MAX_SUBTASKS_PER_PARENT = 10;
 
   constructor(
     private readonly prisma: PrismaService,
     @InjectRedis() private readonly redis: Redis,
     private readonly registry: AgentRegistry,
     private readonly gateway: AppGateway,
+    @Optional() private readonly securityService?: SecurityService,
+    @Optional() private readonly contentSafetyService?: ContentSafetyService,
+    @Optional() private readonly subscriptionsService?: SubscriptionsService,
   ) {}
 
   // ═══════════════════════════════════════════════════════════
@@ -55,7 +64,50 @@ export class AgentOrchestrator {
   // ═══════════════════════════════════════════════════════════
 
   async createTask(userId: string, dto: CreateAgentTaskDto): Promise<string> {
+    if (this.contentSafetyService && dto.goal) {
+      this.contentSafetyService.assertInputAllowed(dto.goal, {
+        channel: 'agent',
+        userId,
+      });
+    }
+    if (this.securityService && dto.goal) {
+      const scan = this.securityService.detectPromptInjection(dto.goal);
+      if (scan.riskScore >= 70) {
+        await this.securityService
+          .logAuditEvent(userId, 'AGENT_TASK_BLOCKED', 'agent_task', 'BLOCKED', {
+            riskScore: scan.riskScore,
+            patterns: scan.matchedPatterns,
+          })
+          .catch(() => undefined);
+        throw new BadRequestException(
+          'Task goal rejected by safety policy: unsafe instruction-override pattern detected',
+        );
+      }
+    }
+
+    if (typeof this.prisma.agentTask?.count === 'function') {
+      const maxConcurrent = this.subscriptionsService
+        ? await this.subscriptionsService
+            .getMaxConcurrentAgentTasks(userId)
+            .catch(() => this.MAX_ACTIVE_TASKS_PER_USER)
+        : this.MAX_ACTIVE_TASKS_PER_USER;
+
+      const activeCount = await this.prisma.agentTask.count({
+        where: {
+          userId,
+          parentTaskId: null,
+          status: { in: ['IDLE', 'RUNNING', 'AWAITING_APPROVAL'] as any },
+        },
+      });
+      if (activeCount >= maxConcurrent) {
+        throw new BadRequestException(
+          `Concurrent active agent task limit reached (${maxConcurrent})`,
+        );
+      }
+    }
+
     const riskTier = this.assessRiskTier(dto.agentType);
+    const requiresApproval = riskTier >= 3;
 
     const task = await this.prisma.agentTask.create({
       data: {
@@ -64,7 +116,8 @@ export class AgentOrchestrator {
         goal: dto.goal,
         plan: dto.context ? { context: dto.context } : undefined,
         riskTier,
-        requiresApproval: riskTier >= 3,
+        requiresApproval,
+        status: requiresApproval ? AgentStatus.AWAITING_APPROVAL : AgentStatus.IDLE,
       },
     });
 
@@ -90,9 +143,23 @@ export class AgentOrchestrator {
     if (!task) {
       throw new NotFoundException(`Task ${taskId} not found`);
     }
+    if (task.status === AgentStatus.CANCELLED) {
+      throw new BadRequestException('Cannot approve a cancelled task');
+    }
+    if (task.status === AgentStatus.COMPLETED) {
+      throw new BadRequestException('Task is already completed');
+    }
+    if (task.status === AgentStatus.RUNNING) {
+      throw new BadRequestException('Task is already running');
+    }
+
     await this.prisma.agentTask.update({
       where: { id: taskId },
-      data: { approvedAt: new Date(), approvedBy: userId },
+      data: {
+        approvedAt: new Date(),
+        approvedBy: userId,
+        status: AgentStatus.IDLE,
+      },
     });
     await this.queueTask(taskId);
     this.logger.log(`Task ${taskId} approved by ${userId}`);
@@ -184,65 +251,98 @@ export class AgentOrchestrator {
         `Intent: ${intent.objective} -> ${intent.requiredAgents.join(', ')}`,
       );
 
-      // ── 2. AGENT SELECTION & DELEGATION ───────────────────
+      // ── 2. AGENT SELECTION & WAVE DAG DELEGATION ──────────
       const outputs: AgentTaskOutput[] = [];
-      const { sequential, parallel } = this.partitionTasks(intent);
+      const outputsByIndex = new Map<number, AgentTaskOutput>();
+      const rawPlanContext =
+        task.plan && typeof task.plan === 'object' && 'context' in (task.plan as Record<string, unknown>)
+          ? String((task.plan as Record<string, unknown>).context ?? '')
+          : '';
+      const sharedContext: Record<string, unknown> = {
+        objective: intent.objective,
+        ...(rawPlanContext
+          ? {
+              userContext: this.securityService
+                ? this.securityService.sanitizeInput(rawPlanContext)
+                : rawPlanContext,
+            }
+          : {}),
+      };
 
-      // Parallel execution for dependency-free subtasks
-      if (parallel.length > 0 && !(await this.isCancelled(taskId))) {
-        const parallelResults = await Promise.allSettled(
-          parallel.map((sub) => this.delegateToAgent(taskId, task.userId, sub, intent)),
+      if (intent.taskBreakdown.length > this.MAX_SUBTASKS_PER_PARENT) {
+        throw new BadRequestException(
+          `Task breakdown exceeds maximum delegated subtask cap (${this.MAX_SUBTASKS_PER_PARENT})`,
+        );
+      }
+
+      const waves = this.buildExecutionWaves(intent.taskBreakdown);
+
+      for (const wave of waves) {
+        if (await this.isCancelled(taskId)) {
+          this.logger.log(`Task ${taskId} aborted cleanly prior to wave ${wave.waveIndex}`);
+          return;
+        }
+
+        const waveResults = await Promise.allSettled(
+          wave.items.map((item) => {
+            const dependencyOutputs: Record<string, unknown> = {};
+            for (const depKey of item.task.dependencies) {
+              const depOut = outputsByIndex.get(Number(depKey));
+              if (depOut) {
+                dependencyOutputs[depOut.agentType] = {
+                  status: depOut.status,
+                  summary: depOut.summary,
+                  result: depOut.result,
+                };
+              }
+            }
+            const scopedInputData: Record<string, unknown> = {
+              ...sharedContext,
+              dependencyOutputs,
+              provenance: {
+                delegatedBy: 'AgentOrchestrator',
+                parentTaskId: taskId,
+                waveIndex: wave.waveIndex,
+              },
+            };
+            return this.delegateToAgent(taskId, task.userId, item.task, intent, scopedInputData);
+          }),
         );
 
-        for (let i = 0; i < parallelResults.length; i++) {
-          const result = parallelResults[i];
+        for (let i = 0; i < waveResults.length; i++) {
+          const item = wave.items[i];
+          const result = waveResults[i];
+          let out: AgentTaskOutput;
           if (result.status === 'fulfilled') {
-            outputs.push(result.value);
+            out = result.value;
           } else {
-            const sub = parallel[i];
-            this.logger.error(`Parallel sub-task failed (${sub.agentType}): ${result.reason}`);
-            outputs.push({
-              taskId: `${taskId}-${sub.agentType}-failed`,
-              agentType: sub.agentType,
+            this.logger.error(`DAG wave ${wave.waveIndex} sub-task failed (${item.task.agentType}): ${result.reason}`);
+            out = {
+              taskId: `${taskId}-${item.task.agentType}-failed`,
+              agentType: item.task.agentType,
               status: TaskStatus.FAILED,
               summary: `Sub-task failed: ${result.reason?.message ?? String(result.reason)}`,
               steps: [],
               errorMessage: result.reason?.message ?? String(result.reason),
               startedAt: new Date().toISOString(),
               completedAt: new Date().toISOString(),
-            });
+            };
           }
-        }
-      }
-
-      // Sequential execution for dependent subtasks
-      for (const sub of sequential) {
-        if (await this.isCancelled(taskId)) {
-          this.logger.log(`Task ${taskId} aborted cleanly due to cancellation`);
-          return;
-        }
-        try {
-          const output = await this.delegateToAgent(taskId, task.userId, sub, intent);
-          outputs.push(output);
-        } catch (err: any) {
-          this.logger.error(`Sequential sub-task recovery (${sub.agentType}): ${err.message}`);
-          outputs.push({
-            taskId: `${taskId}-${sub.agentType}-failed`,
-            agentType: sub.agentType,
-            status: TaskStatus.FAILED,
-            summary: `Recovered from sub-task failure: ${err.message}`,
-            steps: [],
-            errorMessage: err.message,
-            startedAt: new Date().toISOString(),
-            completedAt: new Date().toISOString(),
-          });
+          outputs.push(out);
+          outputsByIndex.set(item.index, out);
+          sharedContext[out.agentType] = {
+            status: out.status,
+            summary: out.summary,
+          };
         }
       }
 
       if (await this.isCancelled(taskId)) return;
 
       // ── 3. VERIFICATION ──────────────────────────────────
-      let verified = true;
+      const failedSubtasks = outputs.filter((o) => o.status === TaskStatus.FAILED).length;
+      let verified = false;
+      let verificationVerdict = intent.requiresVerification ? 'UNVERIFIED' : 'NOT_REQUIRED';
       if (intent.requiresVerification && this.registry.has(AgentType.VERIFICATION)) {
         this.emitEvent(
           'VERIFICATION_STARTED',
@@ -256,7 +356,17 @@ export class AgentOrchestrator {
         const verInput: AgentTaskInput = {
           taskId: `${taskId}-verify`,
           goal: `Verify outputs for: ${task.goal}`,
-          inputData: { agentOutput: outputs.map((o) => o.result) },
+          inputData: {
+            agentOutput: {
+              failedSubtasks,
+              outputs: outputs.map((o) => ({
+                agentType: o.agentType,
+                status: o.status,
+                summary: o.summary,
+                result: o.result,
+              })),
+            },
+          },
           priority: TaskPriority.HIGH,
           userId: task.userId,
         };
@@ -267,14 +377,21 @@ export class AgentOrchestrator {
           1,
           `${taskId}-verify`,
         );
-        verified = verResult.status === TaskStatus.COMPLETED;
+        const verData = (verResult.result as Record<string, unknown> | undefined) ?? {};
+        verificationVerdict = String(verData.verdict ?? 'PENDING_AI');
+        verified =
+          failedSubtasks === 0 &&
+          verResult.status === TaskStatus.COMPLETED &&
+          (verificationVerdict === 'APPROVED' || verData.verified === true);
 
         await this.logStep(
           taskId,
           outputs.length + 1,
           'OBSERVE',
-          `Verification: ${verResult.summary}`,
+          `Verification (${verificationVerdict}): ${verResult.summary}`,
         );
+      } else {
+        verified = failedSubtasks === 0;
       }
 
       // ── 4. FINAL RESPONSE ────────────────────────────────
@@ -295,6 +412,13 @@ export class AgentOrchestrator {
               })),
               summary,
               verified,
+              verificationVerdict,
+              failedSubtasks,
+              provenance: {
+                delegatedBy: 'AgentOrchestrator',
+                parentTaskId: taskId,
+                sourceTaskIds: outputs.map((o) => o.taskId),
+              },
             }),
           ),
         },
@@ -381,6 +505,7 @@ export class AgentOrchestrator {
     userId: string,
     sub: IntentAnalysis['taskBreakdown'][0],
     intent: IntentAnalysis,
+    sharedInputData?: Record<string, unknown>,
   ): Promise<AgentTaskOutput> {
     const agent = this.registry.getOrThrow(sub.agentType);
 
@@ -397,11 +522,13 @@ export class AgentOrchestrator {
       message: `Assigned to ${agent.getDescriptor().name}`,
     });
 
-    const subTaskId = `${parentTaskId}-${sub.agentType}`;
+    const subTaskId = randomUUID();
     const input: AgentTaskInput = {
       taskId: subTaskId,
       goal: sub.description,
       context: intent.objective,
+      inputData: sharedInputData,
+      dependencies: sub.dependencies,
       priority: sub.priority,
       userId,
     };
@@ -521,19 +648,76 @@ export class AgentOrchestrator {
   //  HELPERS
   // ═══════════════════════════════════════════════════════════
 
-  private partitionTasks(intent: IntentAnalysis) {
-    const sequential: IntentAnalysis['taskBreakdown'] = [];
-    const parallel: IntentAnalysis['taskBreakdown'] = [];
+  /**
+   * Topological DAG scheduler that partitions subtasks into ordered execution waves
+   * and throws BadRequestException on invalid or circular dependencies.
+   */
+  buildExecutionWaves(
+    taskBreakdown: IntentAnalysis['taskBreakdown'],
+  ): { waveIndex: number; items: { index: number; task: IntentAnalysis['taskBreakdown'][0] }[] }[] {
+    const n = taskBreakdown.length;
+    if (n === 0) return [];
 
-    for (const sub of intent.taskBreakdown) {
-      if (sub.dependencies.length === 0) {
-        parallel.push(sub);
-      } else {
-        sequential.push(sub);
+    const inDegree = new Array<number>(n).fill(0);
+    const dependents: number[][] = Array.from({ length: n }, () => []);
+
+    for (let i = 0; i < n; i++) {
+      const seenDeps = new Set<number>();
+      for (const depStr of taskBreakdown[i].dependencies ?? []) {
+        const depIdx = Number(depStr);
+        if (!Number.isInteger(depIdx) || depIdx < 0 || depIdx >= n) {
+          throw new BadRequestException(
+            `Invalid dependency index "${depStr}" on task ${i} (${taskBreakdown[i].agentType})`,
+          );
+        }
+        if (depIdx === i) {
+          throw new BadRequestException(
+            `Self-dependency detected on task ${i} (${taskBreakdown[i].agentType})`,
+          );
+        }
+        if (!seenDeps.has(depIdx)) {
+          seenDeps.add(depIdx);
+          inDegree[i] += 1;
+          dependents[depIdx].push(i);
+        }
       }
     }
 
-    return { sequential, parallel };
+    let ready: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (inDegree[i] === 0) ready.push(i);
+    }
+
+    const waves: {
+      waveIndex: number;
+      items: { index: number; task: IntentAnalysis['taskBreakdown'][0] }[];
+    }[] = [];
+    let processed = 0;
+
+    while (ready.length > 0) {
+      const currentWave = ready;
+      ready = [];
+      waves.push({
+        waveIndex: waves.length,
+        items: currentWave.map((idx) => ({ index: idx, task: taskBreakdown[idx] })),
+      });
+      processed += currentWave.length;
+
+      for (const doneIdx of currentWave) {
+        for (const depIdx of dependents[doneIdx]) {
+          inDegree[depIdx] -= 1;
+          if (inDegree[depIdx] === 0) {
+            ready.push(depIdx);
+          }
+        }
+      }
+    }
+
+    if (processed !== n) {
+      throw new BadRequestException('Circular task dependency detected in orchestration DAG');
+    }
+
+    return waves;
   }
 
   private buildFinalSummary(goal: string, outputs: AgentTaskOutput[], verified: boolean): string {
@@ -582,7 +766,11 @@ export class AgentOrchestrator {
   }
 
   private async queueTask(taskId: string): Promise<void> {
-    await this.redis.lpush('agent:task:queue', JSON.stringify({ taskId }));
+    try {
+      await this.redis.lpush('agent:task:queue', JSON.stringify({ taskId }));
+    } catch {
+      this.logger.warn(`Redis unavailable while queuing task ${taskId}; executing inline`);
+    }
     setImmediate(() => this.executeTask(taskId).catch((e) => this.logger.error(e)));
   }
 

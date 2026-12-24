@@ -1,7 +1,7 @@
 // ───────────────────────────────────────────────────────────
 // HYPERMIND AI — Day 6: Context Engineering Service
 // ───────────────────────────────────────────────────────────
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { forwardRef, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { MemoryService } from '../memory/memory.service';
 import { ContextWindow } from '../memory/types';
 import { SecurityService } from '../../shared/security/security.service';
@@ -60,7 +60,7 @@ export class ContextService {
   constructor(
     private readonly memoryService: MemoryService,
     @Optional() securityService?: SecurityService,
-    @Optional() private readonly aiService?: AiService,
+    @Optional() @Inject(forwardRef(() => AiService)) private readonly aiService?: AiService,
   ) {
     this.security = securityService ?? new SecurityService();
   }
@@ -83,6 +83,7 @@ export class ContextService {
     const rawQuery = userQuery ?? messages[messages.length - 1]?.content ?? '';
     const topic = this.detectTopic(messages, rawQuery);
     const followUp = this.analyzeFollowUp(messages, rawQuery, topic);
+    const adaptiveGuidance = this.buildAdaptiveSystemGuidance(topic, followUp);
 
     // 2. Retrieve relevant user-isolated memories using enriched query
     const memoryContext = userId
@@ -104,8 +105,11 @@ export class ContextService {
     // 5. Format specifically for the target model provider
     const formatted = this.formatForModel(compressed, model);
 
-    // Trim systemPrompt if exceeding budget
-    const cappedSystem = this.truncateToTokenLimit(systemPrompt, budget.system);
+    // Trim systemPrompt + adaptive guidance if exceeding budget
+    const enrichedSystem = [systemPrompt, adaptiveGuidance]
+      .filter((s) => s.trim().length > 0)
+      .join('\n\n');
+    const cappedSystem = this.truncateToTokenLimit(enrichedSystem, budget.system);
     const cappedMemory = this.truncateToTokenLimit(memoryContext, budget.memory);
 
     const totalTokens =
@@ -201,6 +205,41 @@ export class ContextService {
       detectedTopic: topic,
       resolvedQuery,
     };
+  }
+
+  /**
+   * Constructs lightweight, grounded domain & continuity guidance derived from
+   * detected topic and follow-up analysis without inflating general prompts.
+   */
+  buildAdaptiveSystemGuidance(topic: string, followUp: FollowUpAnalysis): string {
+    const hints: string[] = [];
+
+    const domainGuidance: Record<string, string> = {
+      coding:
+        'Provide exact, runnable code with explicit error handling, edge-case checks, and accurate symbol names.',
+      research:
+        'Distinguish verified facts from assumptions or open questions, cite provided sources faithfully, and never invent URLs.',
+      security:
+        'Apply defense-in-depth and least-privilege principles; never expose secrets or weaken access controls.',
+      data:
+        'State sample assumptions, units, and reproducible analytical methods clearly.',
+      cinema:
+        'Maintain scene, shot, and character continuity cleanly without claiming finished video rendering unless external pipelines exist.',
+      creative:
+        'Organize narrative concepts and production stages cohesively while respecting user constraints.',
+    };
+
+    if (topic !== 'general' && domainGuidance[topic]) {
+      hints.push(`[Domain Guidance (${topic})]: ${domainGuidance[topic]}`);
+    }
+
+    if (followUp.isFollowUp && followUp.referencesPreviousTopic) {
+      hints.push(
+        '[Conversation Continuity]: This prompt references the prior exchange; maintain consistent terminology and constraints from earlier turns.',
+      );
+    }
+
+    return hints.join('\n');
   }
 
   // ═══════════════════════════════════════════════════════════

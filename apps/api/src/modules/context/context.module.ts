@@ -1,10 +1,10 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { ContextService } from './context.service';
 import { MemoryModule } from '../memory/memory.module';
 import { AiModule } from '../ai/ai.module';
 
 @Module({
-  imports: [MemoryModule, AiModule],
+  imports: [MemoryModule, forwardRef(() => AiModule)],
   providers: [ContextService],
   exports: [ContextService],
 })

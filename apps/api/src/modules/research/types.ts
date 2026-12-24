@@ -60,6 +60,8 @@ export interface ResearchSource {
   url?: string;
   snippet: string;
   reliability: number; // 0 - 1
+  credibilityTier?: 'high' | 'medium' | 'low';
+  publishedAt?: string;
   accessedAt: string;
   suspiciousContentFlagged?: boolean;
 }
@@ -70,7 +72,9 @@ export interface ResearchFinding {
   category: 'fact' | 'claim' | 'analysis' | 'uncertain';
   verified: boolean;
   confidence: number; // 0 - 1
+  credibilityTier?: 'high' | 'medium' | 'low';
   supportingSourceIds: string[];
+  supportingSourceCount?: number;
   agentType: string;
   notes?: string;
 }
@@ -107,14 +111,29 @@ export interface ResearchReport {
   id: string;
   title: string;
   query: string;
+  research_question?: string;
   domain: ResearchDomain;
   executive_summary: string;
   findings: ResearchFinding[];
+  verifiedFacts?: ResearchFinding[];
+  assumptions?: ResearchFinding[];
+  analysis?: ResearchFinding[];
+  unresolvedFindings?: ResearchFinding[];
+  unresolved_questions?: ResearchFinding[];
   sources: ResearchSource[];
   contradictions: ResearchContradiction[];
+  conflicting_findings?: ResearchContradiction[];
   verification: ResearchVerificationSummary;
   methodology: string;
   limitations: string[];
+  references?: Array<{
+    id: string;
+    title: string;
+    provider: string;
+    url?: string;
+    publishedAt?: string;
+    credibilityTier?: 'high' | 'medium' | 'low';
+  }>;
   confidence: number;
   verified: boolean;
   metrics: ResearchExecutionMetrics;

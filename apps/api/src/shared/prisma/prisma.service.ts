@@ -1,9 +1,19 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 
+const SOFT_DELETE_MODELS = new Set([
+  'User',
+  'Conversation',
+  'Message',
+  'File',
+  'MemoryRecord',
+  'Project',
+]);
+
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrismaService.name);
+  private bypassSoftDelete = false;
 
   constructor() {
     super({
@@ -19,29 +29,32 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     await this.$connect();
     this.logger.log('PostgreSQL connected via Prisma');
 
-    // Soft-delete middleware
+    // Soft-delete middleware (scoped strictly to models that define deletedAt)
     this.$use(async (params, next) => {
-      if (params.action === 'delete') {
-        params.action = 'update';
-        params.args.data = { deletedAt: new Date() };
-      }
-      if (params.action === 'deleteMany') {
-        params.action = 'updateMany';
-        params.args.data = { deletedAt: new Date() };
+      if (!this.bypassSoftDelete && SOFT_DELETE_MODELS.has(params.model ?? '')) {
+        params.args = params.args ?? {};
+        if (params.action === 'delete') {
+          params.action = 'update';
+          params.args.data = { deletedAt: new Date() };
+        }
+        if (params.action === 'deleteMany') {
+          params.action = 'updateMany';
+          params.args.data = { deletedAt: new Date() };
+        }
       }
       return next(params);
     });
 
-    // Filter soft-deleted records
+    // Filter soft-deleted records cleanly
     this.$use(async (params, next) => {
-      const softDeleteModels = ['User', 'Conversation', 'Message', 'File'];
-      if (softDeleteModels.includes(params.model ?? '')) {
+      if (!this.bypassSoftDelete && SOFT_DELETE_MODELS.has(params.model ?? '')) {
+        params.args = params.args ?? {};
         if (params.action === 'findUnique' || params.action === 'findFirst') {
           params.action = 'findFirst';
-          params.args.where = { ...params.args.where, deletedAt: null };
+          params.args.where = { ...(params.args.where ?? {}), deletedAt: null };
         }
         if (params.action === 'findMany') {
-          params.args.where = { ...params.args.where, deletedAt: null };
+          params.args.where = { ...(params.args.where ?? {}), deletedAt: null };
         }
       }
       return next(params);
@@ -56,9 +69,40 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     if (process.env.NODE_ENV !== 'test') {
       throw new Error('cleanDatabase is only allowed in test environment');
     }
-    const models = Reflect.ownKeys(this).filter(
-      (key) => key[0] !== '_' && key[0] !== '$',
-    );
-    return Promise.all(models.map((modelKey) => (this as any)[modelKey].deleteMany()));
+    const orderedModels = [
+      'executionLog',
+      'usageRecord',
+      'message',
+      'agentTask',
+      'fileEmbedding',
+      'file',
+      'memoryRecord',
+      'apiKey',
+      'promoRedemption',
+      'promoCampaign',
+      'ageAssuranceRecord',
+      'userPreference',
+      'subscription',
+      'conversation',
+      'conversationFolder',
+      'project',
+      'user',
+    ];
+    this.bypassSoftDelete = true;
+    try {
+      for (const modelKey of orderedModels) {
+        const candidate: unknown = Reflect.get(this, modelKey);
+        if (
+          typeof candidate === 'object' &&
+          candidate !== null &&
+          'deleteMany' in candidate &&
+          typeof (candidate as { deleteMany?: unknown }).deleteMany === 'function'
+        ) {
+          await (candidate as { deleteMany: () => Promise<unknown> }).deleteMany();
+        }
+      }
+    } finally {
+      this.bypassSoftDelete = false;
+    }
   }
 }

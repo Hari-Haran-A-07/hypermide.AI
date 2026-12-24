@@ -279,6 +279,37 @@ export class ExternalSearchService {
     }));
   }
 
+  validateExternalUrl(rawUrl: string): string | undefined {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return undefined;
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.startsWith('127.') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        host.startsWith('169.254.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+        host.startsWith('fc') ||
+        host.startsWith('fd') ||
+        host.startsWith('fe80:')
+      ) {
+        return undefined;
+      }
+      return parsed.toString();
+    } catch {
+      return undefined;
+    }
+  }
+
   private async searchWikipedia(query: string, limit: number): Promise<ResearchSource[]> {
     const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
       query,
@@ -290,14 +321,18 @@ export class ExternalSearchService {
     return items.map((item: any, idx: number) => {
       const title = String(item.title ?? 'Wikipedia Article');
       const cleanSnippet = String(item.snippet ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const validUrl = this.validateExternalUrl(
+        `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`,
+      );
       return {
         id: `wiki-${item.pageid ?? idx}`,
         title,
         type: 'encyclopedia' as const,
         provider: 'wikipedia',
-        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`,
+        ...(validUrl ? { url: validUrl } : {}),
         snippet: cleanSnippet.slice(0, 1000),
         reliability: 0.8,
+        ...(item.timestamp ? { publishedAt: String(item.timestamp) } : {}),
         accessedAt: now,
       };
     });
@@ -314,15 +349,22 @@ export class ExternalSearchService {
     return entries.map((entry, idx) => {
       const title = this.extractXmlTag(entry, 'title') || 'arXiv Preprint';
       const summary = this.extractXmlTag(entry, 'summary') || '';
+      const published = this.extractXmlTag(entry, 'published')?.trim();
       const idUrl = this.extractXmlTag(entry, 'id');
+      const rawUrl = idUrl?.trim();
+      const normalizedUrl = rawUrl?.startsWith('http://arxiv.org/')
+        ? rawUrl.replace(/^http:\/\//, 'https://')
+        : rawUrl;
+      const validUrl = normalizedUrl ? this.validateExternalUrl(normalizedUrl) : undefined;
       return {
         id: `arxiv-${idx + 1}`,
         title: title.replace(/\s+/g, ' ').trim(),
         type: 'academic' as const,
         provider: 'arxiv',
-        url: idUrl?.startsWith('http') ? idUrl.trim() : undefined,
+        ...(validUrl ? { url: validUrl } : {}),
         snippet: summary.replace(/\s+/g, ' ').trim().slice(0, 1000),
         reliability: 0.88,
+        ...(published ? { publishedAt: published } : {}),
         accessedAt: now,
       };
     });
@@ -339,11 +381,19 @@ export class ExternalSearchService {
   }
 
   private async fetchTextWithTimeout(url: string, init?: RequestInit): Promise<string> {
+    const safeUrl = this.validateExternalUrl(url);
+    if (!safeUrl) {
+      throw new Error(`Blocked unsafe or non-public external URL`);
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.FETCH_TIMEOUT_MS);
     try {
-      const response = await fetch(url, {
+      const response = await fetch(safeUrl, {
         ...init,
+        headers: {
+          'User-Agent': 'HypermindAI/1.0 (+https://github.com/Hari-Haran-A-07/hypermide.AI)',
+          ...(init?.headers ?? {}),
+        },
         signal: controller.signal,
       });
       if (!response.ok) {

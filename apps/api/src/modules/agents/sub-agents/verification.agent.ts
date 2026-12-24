@@ -55,22 +55,46 @@ Output format: Return a JSON object with:
       durationMs: Date.now() - start,
     });
 
-    const outputToVerify = input.inputData?.agentOutput;
+    const outputToVerify = input.inputData?.agentOutput as Record<string, unknown> | undefined;
     if (!outputToVerify) {
       return {
-        summary: `Verification requested but no agent output provided to verify. Task: "${input.goal}"`,
+        summary: `Verification rejected: no agent output provided to verify. Task: "${input.goal}"`,
         data: {
           verdict: 'NEEDS_REVISION',
+          verified: false,
           reason: 'No agent output was provided for verification',
           task: input.goal,
         },
       };
     }
 
+    const serializedCheck = JSON.stringify(outputToVerify);
+    const hasUpstreamFailure =
+      outputToVerify.status === 'FAILED' ||
+      Boolean(outputToVerify.errorMessage) ||
+      Boolean(outputToVerify.failedSubtasks && Number(outputToVerify.failedSubtasks) > 0);
+    if (hasUpstreamFailure) {
+      return {
+        summary: `Verification rejected: upstream agent task failed for "${input.goal}".`,
+        data: {
+          verdict: 'REJECTED',
+          verified: false,
+          reason: 'Upstream dependency failed; cannot mark final result as verified.',
+          issues: ['One or more upstream agent tasks failed or returned error states'],
+          task: input.goal,
+        },
+      };
+    }
+
+    const explicitSources = Array.isArray(outputToVerify.sources) ? outputToVerify.sources : [];
+    const hasClaimsArray = Array.isArray(outputToVerify.claims) && outputToVerify.claims.length > 0;
+    const ungroundedFactualClaims =
+      hasClaimsArray && explicitSources.length === 0;
+
     if (this.aiService && this.aiService.hasAnyConfiguredProvider()) {
       try {
         const model = this.aiService.selectBestModel('verification', 'balanced', true);
-        const serialized = JSON.stringify(outputToVerify).slice(0, 6000);
+        const serialized = serializedCheck.slice(0, 6000);
         const completion = await this.aiService.generateCompletion(input.userId, {
           model,
           messages: this.buildMessages(
@@ -83,8 +107,9 @@ Output format: Return a JSON object with:
         });
 
         const parsed = completion.structuredOutput ?? {};
-        const verdict =
-          parsed.verdict === 'APPROVED' || parsed.verdict === 'REJECTED'
+        const verdict = ungroundedFactualClaims
+          ? 'NEEDS_REVISION'
+          : parsed.verdict === 'APPROVED' || parsed.verdict === 'REJECTED'
             ? parsed.verdict
             : 'NEEDS_REVISION';
 
@@ -98,6 +123,7 @@ Output format: Return a JSON object with:
           data: {
             task: input.goal,
             status: 'verified_with_ai',
+            verified: verdict === 'APPROVED',
             verdict,
             scores: parsed.scores ?? null,
             issues: Array.isArray(parsed.issues) ? parsed.issues : [],
@@ -112,17 +138,31 @@ Output format: Return a JSON object with:
     }
 
     this.addStep(steps, 'THINK', {
-      thinkingText: 'Checking completeness, accuracy, and consistency',
+      thinkingText: 'Checking completeness, accuracy, and evidence grounding without external AI judge',
       durationMs: Date.now() - start,
     });
 
+    if (ungroundedFactualClaims) {
+      return {
+        summary: `Verification requires revision for "${input.goal}": factual claims lack supporting sources.`,
+        data: {
+          task: input.goal,
+          status: 'evidence_insufficient',
+          verified: false,
+          verdict: 'NEEDS_REVISION',
+          issues: ['Factual claims reported without supporting sources or evidence URLs'],
+        },
+      };
+    }
+
     return {
-      summary: `Verification completed for task: "${input.goal}". Framework ready for AI-powered quality assessment.`,
+      summary: `Structural verification completed for task: "${input.goal}". Full semantic verification requires a configured AI provider.`,
       data: {
         task: input.goal,
         status: 'framework_ready',
+        verified: false,
         verdict: 'PENDING_AI',
-        note: 'Full AI-powered verification requires model provider to be configured.',
+        note: 'Structural checks passed without upstream failures; full AI-powered verification requires model provider configuration.',
       },
     };
   }

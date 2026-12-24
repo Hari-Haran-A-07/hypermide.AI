@@ -16,7 +16,8 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto): Promise<TokensDto> {
-    const existing = await this.prisma.user.findUnique({ where: { email: dto.email } });
+    const email = dto.email.trim().toLowerCase();
+    const existing = await this.prisma.user.findUnique({ where: { email } });
     if (existing) throw new ConflictException('Email already registered');
 
     const passwordHash = await argon2.hash(dto.password, {
@@ -28,10 +29,11 @@ export class AuthService {
 
     const user = await this.prisma.user.create({
       data: {
-        email: dto.email.toLowerCase(),
+        email,
         name: dto.name,
         passwordHash,
         subscription: { create: { tier: 'FREE' } },
+        preferences: { create: {} },
       },
     });
 
@@ -39,7 +41,9 @@ export class AuthService {
   }
 
   async login(dto: LoginDto): Promise<TokensDto> {
-    const user = await this.prisma.user.findUnique({ where: { email: dto.email.toLowerCase() } });
+    const user = await this.prisma.user.findUnique({
+      where: { email: dto.email.trim().toLowerCase() },
+    });
     if (!user || !user.passwordHash) throw new UnauthorizedException('Invalid credentials');
 
     const valid = await argon2.verify(user.passwordHash, dto.password);

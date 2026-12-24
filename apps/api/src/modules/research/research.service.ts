@@ -23,6 +23,8 @@ import { ContextService } from '../context/context.service';
 import { AppGateway } from '../websocket/app.gateway';
 import { ExternalSearchService, SearchExecutionResult } from './external-search.service';
 import { StartResearchDto } from './dto/research.dto';
+import { ContentSafetyService } from '../safety/content-safety.service';
+import { SubscriptionsService } from '../subscriptions/subscriptions.service';
 import {
   ResearchContradiction,
   ResearchDepth,
@@ -54,6 +56,8 @@ export class ResearchService {
     private readonly contextService: ContextService,
     private readonly gateway: AppGateway,
     @Optional() private readonly securityService?: SecurityService,
+    @Optional() private readonly contentSafetyService?: ContentSafetyService,
+    @Optional() private readonly subscriptionsService?: SubscriptionsService,
   ) {}
 
   private get security(): SecurityService {
@@ -74,6 +78,12 @@ export class ResearchService {
     }
 
     const cleanQuery = this.security.sanitizeInput(dto.query, 4000);
+    if (this.contentSafetyService) {
+      this.contentSafetyService.assertInputAllowed(cleanQuery, {
+        channel: 'research',
+        userId,
+      });
+    }
     const injectionScan = this.security.detectPromptInjection(cleanQuery);
     if (injectionScan.isSuspicious) {
       await this.security.logAuditEvent(userId, 'RESEARCH_START', 'research', 'BLOCKED', {
@@ -86,6 +96,13 @@ export class ResearchService {
     }
 
     const depth: ResearchDepth = dto.depth ?? 'standard';
+    if (depth === 'deep' && this.subscriptionsService) {
+      await this.subscriptionsService.assertEntitlement(
+        userId,
+        'deep_research',
+        'Deep multi-wave research',
+      );
+    }
     const domain = this.classifyDomain(cleanQuery, dto.domain as ResearchDomain | undefined);
 
     // Resolve follow-up context + relevant user memories cleanly via ContextService
@@ -832,6 +849,16 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
     return [...new Set(gaps)];
   }
 
+  computeCredibilityTier(reliability: number, sourceType?: ResearchSource['type']): 'high' | 'medium' | 'low' {
+    if (sourceType === 'academic' || sourceType === 'encyclopedia' || reliability >= 0.85) {
+      return 'high';
+    }
+    if (reliability >= 0.6) {
+      return 'medium';
+    }
+    return 'low';
+  }
+
   async verifyResearchFindings(
     researchId: string,
     userId: string,
@@ -842,15 +869,32 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
     gaps: string[],
   ): Promise<ResearchVerificationSummary> {
     const verAgent = this.registry.getOrThrow(AgentType.VERIFICATION);
-    const validSourceIds = new Set(sources.map((s) => s.id));
 
-    // Enforce evidence-grounded verification invariant: no finding can stay verified=true without valid source IDs
+    for (const s of sources) {
+      s.credibilityTier = s.credibilityTier ?? this.computeCredibilityTier(s.reliability, s.type);
+    }
+    const sourceMap = new Map(sources.map((s) => [s.id, s]));
+    const tierRank: Record<'high' | 'medium' | 'low', number> = { high: 3, medium: 2, low: 1 };
+
+    // Enforce evidence-grounded verification invariant & corroborate across sources
     for (const f of findings) {
-      const validCitations = f.supportingSourceIds.filter((id) => validSourceIds.has(id));
+      const validCitations = [...new Set(f.supportingSourceIds.filter((id) => sourceMap.has(id)))];
       f.supportingSourceIds = validCitations;
+      f.supportingSourceCount = validCitations.length;
+
       if (validCitations.length === 0) {
         f.verified = false;
+        f.credibilityTier = 'low';
         if (f.category === 'fact') f.category = 'claim';
+      } else {
+        const bestTier = validCitations.reduce<'high' | 'medium' | 'low'>((best, id) => {
+          const tier = sourceMap.get(id)?.credibilityTier ?? 'medium';
+          return tierRank[tier] > tierRank[best] ? tier : best;
+        }, 'low');
+        f.credibilityTier = bestTier;
+        if (validCitations.length >= 2) {
+          f.confidence = Number(Math.min(0.98, Math.max(f.confidence, 0.78)).toFixed(2));
+        }
       }
     }
 
@@ -973,19 +1017,37 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
 
     const subtasksCompleted = plan.subtasks.filter((s) => s.status === 'completed').length;
     const subtasksFailed = plan.subtasks.filter((s) => s.status === 'failed').length;
+    const verifiedFacts = findings.filter((f) => f.verified && f.category === 'fact');
+    const assumptions = findings.filter((f) => f.category === 'analysis' && !f.verified);
+    const unresolvedFindings = findings.filter((f) => !f.verified && f.category !== 'analysis');
 
     return {
       id: researchId,
       title: `Deep Research: ${plan.query.slice(0, 90)}`,
       query: plan.query,
+      research_question: plan.query,
       domain: plan.domain,
       executive_summary: executiveSummary,
       findings,
+      verifiedFacts,
+      assumptions,
+      analysis: assumptions,
+      unresolvedFindings,
+      unresolved_questions: unresolvedFindings,
       sources,
       contradictions,
+      conflicting_findings: contradictions,
       verification,
       methodology: `Multi-stage autonomous research pipeline: Intent & Domain Classification -> ${plan.subtasks.length}-subtask DAG Plan (parallel & sequential delegation across AgentRegistry) -> Untrusted-Data Sanitized Retrieval -> Cross-Source Contradiction Check -> Verification Agent Audit.`,
       limitations: gaps,
+      references: sources.map((s) => ({
+        id: s.id,
+        title: s.title,
+        provider: s.provider,
+        ...(s.url ? { url: s.url } : {}),
+        ...(s.publishedAt ? { publishedAt: s.publishedAt } : {}),
+        ...(s.credibilityTier ? { credibilityTier: s.credibilityTier } : {}),
+      })),
       confidence: verification.overallScore,
       verified: verification.verdict === 'APPROVED' || verification.verdict === 'PARTIAL_EVIDENCE',
       metrics: {
@@ -1066,7 +1128,11 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
       data: { status: AgentStatus.CANCELLED, completedAt: new Date() },
     });
 
-    await this.redis.del(this.sessionCacheKey(userId, researchId));
+    try {
+      await this.redis.del(this.sessionCacheKey(userId, researchId));
+    } catch {
+      // Cache invalidation best-effort
+    }
     this.gateway.emitAgentUpdate(userId, researchId, { status: 'CANCELLED' });
     await this.security.logAuditEvent(userId, 'RESEARCH_CANCELLED', researchId, 'SUCCESS');
   }
@@ -1098,22 +1164,29 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
       this.prisma.agentTask.count({ where }),
     ]);
 
+    const researchTasks = tasks.filter((t) => this.isResearchTaskRecord(t));
+    const effectiveTotal = researchTasks.length === tasks.length ? total : researchTasks.length;
+
     return {
-      items: tasks.map((t) => this.mapTaskToSession(t)),
-      total,
+      items: researchTasks.map((t) => this.mapTaskToSession(t)),
+      total: effectiveTotal,
       page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      totalPages: Math.max(1, Math.ceil(effectiveTotal / limit)),
     };
   }
 
   async getResearchDetail(researchId: string, userId: string): Promise<ResearchSession> {
-    const cached = await this.redis.get(this.sessionCacheKey(userId, researchId));
-    if (cached) {
-      const parsed = JSON.parse(cached) as ResearchSession;
-      if (parsed.userId === userId) {
-        return parsed;
+    try {
+      const cached = await this.redis.get(this.sessionCacheKey(userId, researchId));
+      if (cached) {
+        const parsed = JSON.parse(cached) as ResearchSession;
+        if (parsed.userId === userId) {
+          return parsed;
+        }
       }
+    } catch {
+      // Fall through cleanly to PostgreSQL lookup when Redis is unavailable
     }
 
     const task = await this.prisma.agentTask.findFirst({
@@ -1156,13 +1229,16 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
     }
 
     const r = session.report;
-    const verifiedFacts = r.findings.filter((f) => f.verified && f.category === 'fact');
-    const claims = r.findings.filter((f) => !f.verified);
+    const verifiedFacts = r.verifiedFacts ?? r.findings.filter((f) => f.verified && f.category === 'fact');
+    const assumptions = r.assumptions ?? r.findings.filter((f) => !f.verified && f.category === 'analysis');
+    const unresolved = r.unresolvedFindings ?? r.findings.filter((f) => !f.verified && f.category !== 'analysis');
 
     const md = [
       `# ${r.title}`,
       ``,
-      `- **Query:** ${r.query}`,
+      `## Research Question`,
+      r.research_question ?? r.query,
+      ``,
       `- **Domain:** ${r.domain}`,
       `- **Verification Verdict:** ${r.verification.verdict} (Score: ${(r.confidence * 100).toFixed(0)}%)`,
       `- **Generated:** ${r.createdAt}`,
@@ -1170,38 +1246,58 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
       `## Executive Summary`,
       r.executive_summary,
       ``,
+      `## Methodology`,
+      r.methodology,
+      ``,
       `## Verified Facts (${verifiedFacts.length})`,
       ...(verifiedFacts.length > 0
         ? verifiedFacts.map(
-            (f) => `- **[VERIFIED | ${(f.confidence * 100).toFixed(0)}%]** ${f.statement} *(Sources: ${f.supportingSourceIds.join(', ')})*`,
+            (f) =>
+              `- **[VERIFIED | ${f.credibilityTier?.toUpperCase() ?? 'MEDIUM'} | ${(f.confidence * 100).toFixed(0)}%]** ${f.statement} *(Sources: ${f.supportingSourceIds.join(', ')})*`,
           )
         : [`- No independently source-verified facts recorded.`]),
-      ``,
-      `## Unverified Claims & Analysis (${claims.length})`,
-      ...(claims.length > 0
-        ? claims.map(
-            (f) => `- **[${f.category.toUpperCase()} | ${(f.confidence * 100).toFixed(0)}%]** ${f.statement}`,
-          )
-        : [`- None.`]),
       ``,
       `## Sources (${r.sources.length})`,
       ...(r.sources.length > 0
         ? r.sources.map(
             (s) =>
-              `- **[${s.id}] ${s.title}** (${s.type} via \`${s.provider}\`, reliability: ${(s.reliability * 100).toFixed(0)}%)${
-                s.url ? ` — ${s.url}` : ''
-              }`,
+              `- **[${s.id}] ${s.title}** (${s.type}, tier: ${s.credibilityTier ?? 'medium'} via \`${s.provider}\`${
+                s.publishedAt ? `, published: ${s.publishedAt}` : ''
+              }, reliability: ${(s.reliability * 100).toFixed(0)}%)${s.url ? ` — ${s.url}` : ''}`,
           )
         : [`- No sources retrieved.`]),
       ``,
-      `## Contradictions & Limitations`,
+      `## Conflicting Findings (${r.contradictions.length})`,
       ...(r.contradictions.length > 0
         ? r.contradictions.map((c) => `- **Contradiction (${c.severity}):** ${c.description}`)
         : [`- No direct contradictions detected.`]),
-      ...r.limitations.map((l) => `- **Limitation:** ${l}`),
       ``,
-      `## Methodology`,
-      r.methodology,
+      `## Analytical Interpretations & Assumptions (${assumptions.length})`,
+      ...(assumptions.length > 0
+        ? assumptions.map(
+            (f) => `- **[ANALYSIS | ${(f.confidence * 100).toFixed(0)}%]** ${f.statement}`,
+          )
+        : [`- None.`]),
+      ``,
+      `## Limitations (${r.limitations.length})`,
+      ...(r.limitations.length > 0 ? r.limitations.map((l) => `- ${l}`) : [`- None noted.`]),
+      ``,
+      `## Unresolved Claims & Open Questions (${unresolved.length})`,
+      ...(unresolved.length > 0
+        ? unresolved.map(
+            (f) => `- **[${f.category.toUpperCase()} | ${(f.confidence * 100).toFixed(0)}%]** ${f.statement}`,
+          )
+        : [`- None.`]),
+      ``,
+      `## References (${r.sources.length})`,
+      ...(r.sources.length > 0
+        ? r.sources.map(
+            (s, i) =>
+              `${i + 1}. ${s.title} (${s.provider}${s.publishedAt ? `, ${s.publishedAt}` : ''})${
+                s.url ? ` — ${s.url}` : ''
+              }`,
+          )
+        : [`1. No external references cited.`]),
     ].join('\n');
 
     return {
@@ -1228,9 +1324,26 @@ Return JSON: { "findings": [{ "statement": string, "category": "fact"|"claim"|"a
   //  INTERNAL HELPERS
   // ═══════════════════════════════════════════════════════════
 
+  private isResearchReport(value: unknown): value is ResearchReport {
+    return Boolean(
+      value &&
+        typeof value === 'object' &&
+        'executive_summary' in value &&
+        'verification' in value &&
+        'findings' in value &&
+        'sources' in value &&
+        'metrics' in value,
+    );
+  }
+
+  private isResearchTaskRecord(task: { plan?: unknown; result?: unknown }): boolean {
+    const planObj = task.plan as { subtasks?: unknown } | null | undefined;
+    return Array.isArray(planObj?.subtasks) || this.isResearchReport(task.result);
+  }
+
   private mapTaskToSession(task: any): ResearchSession {
     const planObj = (task.plan as any) ?? {};
-    const reportObj = (task.result as ResearchReport | null) ?? undefined;
+    const reportObj = this.isResearchReport(task.result) ? task.result : undefined;
 
     const statusMap: Record<string, ResearchStageStatus> = {
       IDLE: 'planning',

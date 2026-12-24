@@ -1,6 +1,6 @@
 import {
   Controller, Post, Get, Param, Body, Query, Req, UseGuards,
-  HttpCode, HttpStatus,
+  HttpCode, HttpStatus, NotFoundException,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
 import { AgentOrchestrator } from './agent-orchestrator.service';
@@ -33,13 +33,14 @@ export class AgentsController {
   async getStats(@Req() req: any) {
     const userId: string = req.user.sub;
 
-    const [total, active, completed, failed, idle, cancelled] = await Promise.all([
+    const [total, active, completed, failed, idle, cancelled, awaitingApproval] = await Promise.all([
       this.prisma.agentTask.count({ where: { userId } }),
       this.prisma.agentTask.count({ where: { userId, status: 'RUNNING' } }),
       this.prisma.agentTask.count({ where: { userId, status: 'COMPLETED' } }),
       this.prisma.agentTask.count({ where: { userId, status: 'FAILED' } }),
       this.prisma.agentTask.count({ where: { userId, status: 'IDLE' } }),
       this.prisma.agentTask.count({ where: { userId, status: 'CANCELLED' } }),
+      this.prisma.agentTask.count({ where: { userId, status: 'AWAITING_APPROVAL' } }),
     ]);
 
     return {
@@ -49,6 +50,7 @@ export class AgentsController {
       failed,
       idle,
       cancelled,
+      awaitingApproval,
       registeredAgents: this.registry.getAll().length,
     };
   }
@@ -117,7 +119,7 @@ export class AgentsController {
       },
     });
     if (!task) {
-      return { statusCode: 404, message: 'Task not found' };
+      throw new NotFoundException('Task not found');
     }
     return task;
   }
