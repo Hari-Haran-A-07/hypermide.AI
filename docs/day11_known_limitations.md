@@ -1,0 +1,9 @@
+# HYPERMIND AI — Day 11 Known Limitations & External Blockers
+
+1. **No Live Server STT/TTS Provider Keys:** `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, and `AZURE_SPEECH_KEY` are unset on the local host. Server `/voice/transcribe` and `/voice/synthesize` return honest `503 Unavailable`; interactive voice relies on browser `SpeechRecognition` / `SpeechSynthesis` and text fallback.
+2. **No External Third-Party Age Verification Provider Keys:** `AGE_ASSURANCE_PROVIDER` and `AGE_ASSURANCE_API_KEY` are unset. Age verification requests preserve consent & method metadata honestly in `NOT_VERIFIED` state rather than mocking verification.
+3. **No Payment Gateway Keys (`Stripe`):** `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` are unset. Paid subscription checkout is safely disabled (`503`); inclusive 6-month promotional trials (`HYPERMIND_PRO_6M`) execute cleanly internally with automatic downgrade to `FREE`.
+4. **Live LLM Completion Credentials Unset:** End-to-end multilingual LLM fluency (e.g., generative Tamil/Hindi/Arabic prose quality) depends on configured external/Ollama models once API keys or local Ollama runtime are provided. Platform detection, localization strings, prompt framing, moderation, and persistence are independently verified.
+5. **Commercial Web Search Providers Unconfigured:** `Tavily`, `Serper`, and `Brave` keys are unset; `Wikipedia` and `arXiv` external research execute live over HTTPS.
+6. **Non-Latin Safety Rule Expansion:** `ContentSafetyService` blocks explicit sexual/nude content across all 13 covered pattern languages and bypasses using deterministic rules + anti-obfuscation normalization; deep contextual ambiguity benefits further once live moderation/LLM classifiers are configured with external provider keys.
+7. **`npm audit` Network Registry Reachability:** Live external dependency audit requires external registry access (`registry.npmjs.org`) when online.

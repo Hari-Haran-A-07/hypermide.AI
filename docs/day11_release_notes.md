@@ -1,0 +1,8 @@
+# HYPERMIND AI — Day 11 Release Notes
+
+## Highlights
+- **Global Multilingual Intelligence (17 Languages + RTL):** Added `I18nModule` supporting English, Tamil, Hindi, Spanish, French, German, Portuguese, Arabic (`rtl`), Chinese, Japanese, Korean, Bengali, Telugu, Malayalam, Kannada, Marathi, and Urdu (`rtl`) with automatic detection, mixed-language tolerance, localized greetings/refusals, per-user defaults, and per-conversation overrides.
+- **Personalized AI Identity (`Mr. Hyper` / `Mrs. Hyper`):** Added `IdentityService` mapping masculine voices to `Mr. Hyper` and feminine voices to `Mrs. Hyper` independently of user gender, plus a server-enforced 2-change custom nickname allowance with immutable history and restore-default support.
+- **Honest Voice System:** Replaced simulated chat voice dictation with genuine browser `SpeechRecognition` / `SpeechSynthesis`, explicit microphone permission handling, clean provider interfaces, and truthful `UNAVAILABLE` status reporting when server speech API keys are unset.
+- **Universal Zero-Tolerance Content Safety & Privacy-Preserving Age Assurance:** Implemented `SafetyModule` permanently prohibiting explicit sexual and nude content across every subscription tier, region, channel, and age state, while separating non-sexual regional age-assurance policies (`GLOBAL`, `IN`, `US`, `GB`, `DE`, `FR`, `JP`, `BR`, `AU`, `CA`) with zero raw ID image storage and strict rejection of payment-card-only proofs.
+- **Subscriptions & Inclusive 6-Month Pro Promo (`HYPERMIND_PRO_6M`):** Added `PREMIUM` tier, server-enforced entitlement limits, and an inclusive single-redemption 6-month `PRO` trial campaign that reverts automatically to `FREE` upon expiry with no automatic billing.
